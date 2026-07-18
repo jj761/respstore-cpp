@@ -145,3 +145,47 @@ ParseOutcome try_parse_one_command(ClientConnection &conn)
 
     return {ParseResult::Complete, std::move(elements), {}};
 }
+
+// ---------------------------------------------------------------------------
+// RESP encoding — Phase 2 addition, appended after Phase 1's parser so the
+// tested decode logic above is untouched.
+// ---------------------------------------------------------------------------
+std::string encode_simple_string(const std::string &s)
+{
+    return "+" + s + "\r\n";
+}
+
+std::string encode_error(const std::string &s)
+{
+    return "-" + s + "\r\n";
+}
+
+std::string encode_integer(long long n)
+{
+    return ":" + std::to_string(n) + "\r\n";
+}
+
+std::string encode_bulk_string(const std::string &s)
+{
+    return "$" + std::to_string(s.size()) + "\r\n" + s + "\r\n";
+}
+
+std::string encode_null_bulk_string()
+{
+    return "$-1\r\n";
+}
+
+std::string encode_null_array()
+{
+    return "*-1\r\n";
+}
+
+std::string encode_resp_array(const std::vector<std::string> &items)
+{
+    std::string out = "*" + std::to_string(items.size()) + "\r\n";
+    for (const auto &item : items)
+    {
+        out += encode_bulk_string(item);
+    }
+    return out;
+}
