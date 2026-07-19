@@ -1,5 +1,6 @@
 #include "command_dispatch.h"
 #include "datastore/string_store.h"
+#include "datastore/hash_store.h"
 
 #include <algorithm>
 #include <cctype>
@@ -12,14 +13,8 @@
 namespace
 {
 
-    // ---------------------------------------------------------------------------
-    // Single-threaded, single-instance data store. Matches the Phase 3 event
-    // loop design (one thread, serialized command execution, no locking) the
-    // plan already commits to -- a global here is consistent with that model,
-    // not a shortcut around it. If the concurrency model changes, this is the
-    // one place that needs to change.
-    // ---------------------------------------------------------------------------
     StringStore g_string_store;
+    HashStore g_hash_store;
 
     std::string to_upper(const std::string &s)
     {
@@ -44,14 +39,15 @@ namespace
     void send_integer(ClientConnection &conn, long long n) { conn.write_buffer += encode_integer(n); }
     void send_bulk(ClientConnection &conn, const std::string &s) { conn.write_buffer += encode_bulk_string(s); }
     void send_null_bulk(ClientConnection &conn) { conn.write_buffer += encode_null_bulk_string(); }
+    // New: HGETALL is the first real consumer of encode_resp_array (was declared
+    // since Phase 2/Session 3 but unused by any handler until now).
+    void send_array(ClientConnection &conn, const std::vector<std::string> &items) { conn.write_buffer += encode_resp_array(items); }
 
     void send_wrong_arity(ClientConnection &conn, const std::string &command_name)
     {
         send_error(conn, "ERR wrong number of arguments for '" + to_lower(command_name) + "' command");
     }
 
-    // Strict integer parse, same discipline as resp_parser.cpp's length-field
-    // parsing: rejects empty input, non-digit characters, trailing junk.
     bool parse_strict_ll(const std::string &s, long long &out)
     {
         if (s.empty())
@@ -62,11 +58,6 @@ namespace
         return result.ec == std::errc() && result.ptr == s.data() + s.size();
     }
 
-    // ---------------------------------------------------------------------------
-    // Phase 5 / Phase 6 hooks. Intentionally no-ops until those phases exist --
-    // designed in now, per the plan, so execute_command's shape doesn't need to
-    // change later.
-    // ---------------------------------------------------------------------------
     void aof_log_if_enabled(const std::vector<std::string> &args) { (void)args; }
     void propagate_to_followers(const std::vector<std::string> &args) { (void)args; }
 
@@ -324,6 +315,90 @@ namespace
         send_integer(conn, static_cast<long long>(g_string_store.strlen_of(args[1])));
     }
 
+    // --- Phase 4: hash command handlers ------------------------------------
+
+    // HSET key field value [field value ...]
+    // Real Redis (4.0+) accepts multiple field/value pairs per call and
+    // replies with the count of *new* fields added (overwrites of existing
+    // fields don't count). Supported here even though the plan's Phase 4
+    // line only lists "HSET" without specifying arity, because (a) it's a
+    // trivial extension of the single-field case -- the loop below just
+    // calls HashStore::hset once per pair -- and (b) the project's own
+    // stated goal is testability against real redis-cli, which will send
+    // multi-field HSET calls.
+    void cmd_hset(ClientConnection &conn, const std::vector<std::string> &args)
+    {
+        // args[0]=HSET, args[1]=key, then field/value pairs from args[2] on.
+        // Need at least one pair, and the trailing tokens must form complete
+        // pairs (even count).
+        if (args.size() < 4 || (args.size() - 2) % 2 != 0)
+        {
+            send_wrong_arity(conn, "hset");
+            return;
+        }
+
+        const std::string &key = args[1];
+        long long new_fields = 0;
+        for (size_t i = 2; i < args.size(); i += 2)
+        {
+            if (g_hash_store.hset(key, args[i], args[i + 1]))
+            {
+                ++new_fields;
+            }
+        }
+        send_integer(conn, new_fields);
+    }
+
+    void cmd_hget(ClientConnection &conn, const std::vector<std::string> &args)
+    {
+        if (args.size() != 3)
+        {
+            send_wrong_arity(conn, "hget");
+            return;
+        }
+        std::string value;
+        if (g_hash_store.hget(args[1], args[2], value))
+        {
+            send_bulk(conn, value);
+        }
+        else
+        {
+            send_null_bulk(conn);
+        }
+    }
+
+    // HDEL key field [field ...]
+    void cmd_hdel(ClientConnection &conn, const std::vector<std::string> &args)
+    {
+        if (args.size() < 3)
+        {
+            send_wrong_arity(conn, "hdel");
+            return;
+        }
+        std::vector<std::string> fields(args.begin() + 2, args.end());
+        send_integer(conn, static_cast<long long>(g_hash_store.hdel(args[1], fields)));
+    }
+
+    void cmd_hgetall(ClientConnection &conn, const std::vector<std::string> &args)
+    {
+        if (args.size() != 2)
+        {
+            send_wrong_arity(conn, "hgetall");
+            return;
+        }
+        send_array(conn, g_hash_store.hgetall(args[1]));
+    }
+
+    void cmd_hexists(ClientConnection &conn, const std::vector<std::string> &args)
+    {
+        if (args.size() != 3)
+        {
+            send_wrong_arity(conn, "hexists");
+            return;
+        }
+        send_integer(conn, g_hash_store.hexists(args[1], args[2]) ? 1 : 0);
+    }
+
     const std::unordered_map<std::string, CommandSpec> &command_table()
     {
         static const std::unordered_map<std::string, CommandSpec> table = {
@@ -339,6 +414,11 @@ namespace
             {"DECR", {cmd_decr, true}},
             {"APPEND", {cmd_append, true}},
             {"STRLEN", {cmd_strlen, false}},
+            {"HSET", {cmd_hset, true}},
+            {"HGET", {cmd_hget, false}},
+            {"HDEL", {cmd_hdel, true}},
+            {"HGETALL", {cmd_hgetall, false}},
+            {"HEXISTS", {cmd_hexists, false}},
         };
         return table;
     }

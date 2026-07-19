@@ -9,6 +9,7 @@ add_library(respstore_core
     src/server.cpp
     src/command_dispatch.cpp
     src/datastore/string_store.cpp
+    src/datastore/hash_store.cpp
 )
 target_include_directories(respstore_core PUBLIC src)
 add_executable(respstore src/main.cpp)
@@ -23,3 +24,6 @@ add_test(NAME datastore COMMAND test_datastore)
 add_executable(test_server tests/test_server.cpp)
 target_link_libraries(test_server PRIVATE respstore_core)
 add_test(NAME server COMMAND test_server)
+add_executable(test_hash_store tests/test_hash_store.cpp)
+target_link_libraries(test_hash_store PRIVATE respstore_core)
+add_test(NAME hash_store COMMAND test_hash_store)
