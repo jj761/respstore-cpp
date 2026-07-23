@@ -2,13 +2,16 @@
 #include "datastore/string_store.h"
 #include "datastore/hash_store.h"
 #include "datastore/list_store.h"
+#include "datastore/zset_store.h"
 
 #include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <iomanip>
 #include <optional>
+#include <sstream>
 #include <unordered_map>
 
 namespace
@@ -17,6 +20,7 @@ namespace
     StringStore g_string_store;
     HashStore g_hash_store;
     ListStore g_list_store;
+    ZsetStore g_zset_store;
 
     std::string to_upper(const std::string &s)
     {
@@ -63,6 +67,40 @@ namespace
         }
         auto result = std::from_chars(s.data(), s.data() + s.size(), out);
         return result.ec == std::errc() && result.ptr == s.data() + s.size();
+    }
+
+    // New (Phase 4 zset sub-phase): strict double parse for ZADD's score
+    // arguments and ZINCRBY's increment argument. Same all-or-nothing
+    // contract as parse_strict_ll -- the entire token must parse as a
+    // float, no partial/trailing-garbage acceptance.
+    bool parse_strict_double(const std::string &s, double &out)
+    {
+        if (s.empty())
+        {
+            return false;
+        }
+        auto result = std::from_chars(s.data(), s.data() + s.size(), out);
+        return result.ec == std::errc() && result.ptr == s.data() + s.size();
+    }
+
+    // New (Phase 4 zset sub-phase): renders a score for ZSCORE/ZINCRBY/
+    // ZRANGE WITHSCORES replies. Integer-valued doubles render without a
+    // decimal point ("5", not "5.0"); everything else uses 17-digit
+    // precision. NOT byte-identical to real Redis's internal
+    // shortest-round-trip double formatter -- correct and round-trippable,
+    // but a direct diff against real redis-cli output could show
+    // differences in edge cases (e.g. very large magnitudes exceeding
+    // long long range fall through to the ostringstream branch rather than
+    // the integer-literal branch).
+    std::string format_double(double d)
+    {
+        if (d == static_cast<double>(static_cast<long long>(d)))
+        {
+            return std::to_string(static_cast<long long>(d));
+        }
+        std::ostringstream oss;
+        oss << std::setprecision(17) << d;
+        return oss.str();
     }
 
     void aof_log_if_enabled(const std::vector<std::string> &args) { (void)args; }
@@ -567,6 +605,138 @@ namespace
         send_integer(conn, g_list_store.llen(args[1]));
     }
 
+    // --- Phase 4: zset command handlers -------------------------------------
+
+    // ZADD key score member [score member ...]
+    // Decision: only the base form -- no NX/XX/GT/LT/CH flags (out of scope
+    // per the plan's one-line spec; see ZsetStore's own scope note on why
+    // ZREM is also absent). Replies with the count of newly added members,
+    // matching real Redis's default (unflagged) ZADD.
+    void cmd_zadd(ClientConnection &conn, const std::vector<std::string> &args)
+    {
+        if (args.size() < 4 || (args.size() - 2) % 2 != 0)
+        {
+            send_wrong_arity(conn, "zadd");
+            return;
+        }
+        std::vector<std::pair<double, std::string>> pairs;
+        pairs.reserve((args.size() - 2) / 2);
+        for (size_t i = 2; i < args.size(); i += 2)
+        {
+            double score = 0.0;
+            if (!parse_strict_double(args[i], score))
+            {
+                send_error(conn, "ERR value is not a valid float");
+                return;
+            }
+            pairs.emplace_back(score, args[i + 1]);
+        }
+        send_integer(conn, g_zset_store.zadd(args[1], pairs));
+    }
+
+    void cmd_zscore(ClientConnection &conn, const std::vector<std::string> &args)
+    {
+        if (args.size() != 3)
+        {
+            send_wrong_arity(conn, "zscore");
+            return;
+        }
+        auto score = g_zset_store.zscore(args[1], args[2]);
+        if (!score.has_value())
+        {
+            send_null_bulk(conn);
+            return;
+        }
+        send_bulk(conn, format_double(*score));
+    }
+
+    // ZRANK key member -- 0-based ascending rank. Missing key or member ->
+    // null bulk (matches real Redis's nil reply for ZRANK on a nonexistent
+    // element), not an error.
+    void cmd_zrank(ClientConnection &conn, const std::vector<std::string> &args)
+    {
+        if (args.size() != 3)
+        {
+            send_wrong_arity(conn, "zrank");
+            return;
+        }
+        auto rank = g_zset_store.zrank(args[1], args[2]);
+        if (!rank.has_value())
+        {
+            send_null_bulk(conn);
+            return;
+        }
+        send_integer(conn, *rank);
+    }
+
+    // ZINCRBY key increment member -- creates key/member with score ==
+    // increment if either doesn't exist yet, matching real Redis. Always
+    // replies with the new score as a bulk string.
+    void cmd_zincrby(ClientConnection &conn, const std::vector<std::string> &args)
+    {
+        if (args.size() != 4)
+        {
+            send_wrong_arity(conn, "zincrby");
+            return;
+        }
+        double increment = 0.0;
+        if (!parse_strict_double(args[2], increment))
+        {
+            send_error(conn, "ERR value is not a valid float");
+            return;
+        }
+        double new_score = g_zset_store.zincrby(args[1], increment, args[3]);
+        send_bulk(conn, format_double(new_score));
+    }
+
+    // ZRANGE key start stop [WITHSCORES]
+    // Decision, not specified by the plan's one-line ZRANGE spec: optional
+    // trailing WITHSCORES flag (matches real Redis), added because a sorted
+    // set with no way to read scores back via ZRANGE would be hard to
+    // verify against real redis-cli. Without WITHSCORES: plain member list
+    // in ascending-rank order (mirrors LRANGE). With WITHSCORES: interleaved
+    // member,score,member,score,... using format_double for each score.
+    // Index translation/clamping is delegated entirely to
+    // ZsetStore::zrange, same convention as LRANGE. Missing key -> empty
+    // array, not an error.
+    void cmd_zrange(ClientConnection &conn, const std::vector<std::string> &args)
+    {
+        if (args.size() != 4 && args.size() != 5)
+        {
+            send_wrong_arity(conn, "zrange");
+            return;
+        }
+        bool with_scores = false;
+        if (args.size() == 5)
+        {
+            if (to_upper(args[4]) != "WITHSCORES")
+            {
+                send_error(conn, "ERR syntax error");
+                return;
+            }
+            with_scores = true;
+        }
+        long long start = 0, stop = 0;
+        if (!parse_strict_ll(args[2], start) || !parse_strict_ll(args[3], stop))
+        {
+            send_error(conn, "ERR value is not an integer or out of range");
+            return;
+        }
+
+        auto result = g_zset_store.zrange(args[1], start, stop);
+        std::vector<std::string> reply;
+        reply.reserve(with_scores ? result.size() * 2 : result.size());
+        for (const auto &entry : result)
+        {
+            reply.push_back(entry.first);
+            if (with_scores)
+            {
+                reply.push_back(format_double(entry.second));
+            }
+        }
+        send_array(conn, reply);
+    }
+
     const std::unordered_map<std::string, CommandSpec> &command_table()
     {
         static const std::unordered_map<std::string, CommandSpec> table = {
@@ -593,6 +763,11 @@ namespace
             {"RPOP", {cmd_rpop, true}},
             {"LRANGE", {cmd_lrange, false}},
             {"LLEN", {cmd_llen, false}},
+            {"ZADD", {cmd_zadd, true}},
+            {"ZSCORE", {cmd_zscore, false}},
+            {"ZRANK", {cmd_zrank, false}},
+            {"ZINCRBY", {cmd_zincrby, true}},
+            {"ZRANGE", {cmd_zrange, false}},
         };
         return table;
     }

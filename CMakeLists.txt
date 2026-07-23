@@ -11,6 +11,8 @@ add_library(respstore_core
     src/datastore/string_store.cpp
     src/datastore/hash_store.cpp
     src/datastore/list_store.cpp
+    src/skiplist.cpp
+    src/datastore/zset_store.cpp
 )
 target_include_directories(respstore_core PUBLIC src)
 add_executable(respstore src/main.cpp)
@@ -31,3 +33,9 @@ add_test(NAME hash_store COMMAND test_hash_store)
 add_executable(test_list_store tests/test_list_store.cpp)
 target_link_libraries(test_list_store PRIVATE respstore_core)
 add_test(NAME list_store COMMAND test_list_store)
+add_executable(test_skiplist tests/test_skiplist.cpp)
+target_link_libraries(test_skiplist PRIVATE respstore_core)
+add_test(NAME skiplist COMMAND test_skiplist)
+add_executable(test_zset_store tests/test_zset_store.cpp)
+target_link_libraries(test_zset_store PRIVATE respstore_core)
+add_test(NAME zset_store COMMAND test_zset_store)
