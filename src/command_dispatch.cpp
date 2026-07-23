@@ -1,6 +1,7 @@
 #include "command_dispatch.h"
 #include "datastore/string_store.h"
 #include "datastore/hash_store.h"
+#include "datastore/list_store.h"
 
 #include <algorithm>
 #include <cctype>
@@ -15,6 +16,7 @@ namespace
 
     StringStore g_string_store;
     HashStore g_hash_store;
+    ListStore g_list_store;
 
     std::string to_upper(const std::string &s)
     {
@@ -42,6 +44,11 @@ namespace
     // New: HGETALL is the first real consumer of encode_resp_array (was declared
     // since Phase 2/Session 3 but unused by any handler until now).
     void send_array(ClientConnection &conn, const std::vector<std::string> &items) { conn.write_buffer += encode_resp_array(items); }
+    // New (Phase 4 list sub-phase): first real consumer of encode_null_array,
+    // declared since Phase 2 alongside encode_resp_array but unused until
+    // LPOP/RPOP with an explicit count needed to distinguish "key doesn't
+    // exist" (nil array) from "key exists but count was 0" (empty array).
+    void send_null_array(ClientConnection &conn) { conn.write_buffer += encode_null_array(); }
 
     void send_wrong_arity(ClientConnection &conn, const std::string &command_name)
     {
@@ -399,6 +406,167 @@ namespace
         send_integer(conn, g_hash_store.hexists(args[1], args[2]) ? 1 : 0);
     }
 
+    // --- Phase 4: list command handlers ------------------------------------
+
+    // LPUSH key value [value ...]
+    // Multi-value push supported per real Redis (each value pushed in
+    // sequence, so the last value given ends up as the new head) --
+    // same trivial-extension rationale as multi-field HSET above.
+    void cmd_lpush(ClientConnection &conn, const std::vector<std::string> &args)
+    {
+        if (args.size() < 3)
+        {
+            send_wrong_arity(conn, "lpush");
+            return;
+        }
+        std::vector<std::string> values(args.begin() + 2, args.end());
+        send_integer(conn, g_list_store.lpush(args[1], values));
+    }
+
+    // RPUSH key value [value ...]
+    void cmd_rpush(ClientConnection &conn, const std::vector<std::string> &args)
+    {
+        if (args.size() < 3)
+        {
+            send_wrong_arity(conn, "rpush");
+            return;
+        }
+        std::vector<std::string> values(args.begin() + 2, args.end());
+        send_integer(conn, g_list_store.rpush(args[1], values));
+    }
+
+    // LPOP key [count]
+    // Decision (logged per project discipline, not silently assumed):
+    // no-count form replies with a bulk string (or null bulk if missing/
+    // empty); count form always replies with an array, using a *null*
+    // array specifically when the key doesn't exist (matches real Redis
+    // LPOP/RPOP's documented nil-on-missing-key behavior for both forms,
+    // as distinct from HGETALL's empty-array-on-missing-key convention --
+    // different commands, different documented reply shapes, not an
+    // inconsistency). A count of 0 on an existing key yields an empty
+    // array, list untouched. Negative count is a syntax/range error.
+    void cmd_lpop(ClientConnection &conn, const std::vector<std::string> &args)
+    {
+        if (args.size() == 2)
+        {
+            auto result = g_list_store.lpop(args[1], 1);
+            if (!result.has_value() || result->empty())
+            {
+                send_null_bulk(conn);
+            }
+            else
+            {
+                send_bulk(conn, (*result)[0]);
+            }
+            return;
+        }
+
+        if (args.size() != 3)
+        {
+            send_wrong_arity(conn, "lpop");
+            return;
+        }
+
+        long long count = 0;
+        if (!parse_strict_ll(args[2], count))
+        {
+            send_error(conn, "ERR value is not an integer or out of range");
+            return;
+        }
+        if (count < 0)
+        {
+            send_error(conn, "ERR value is out of range, must be positive");
+            return;
+        }
+
+        auto result = g_list_store.lpop(args[1], count);
+        if (!result.has_value())
+        {
+            send_null_array(conn);
+        }
+        else
+        {
+            send_array(conn, *result);
+        }
+    }
+
+    // RPOP key [count] -- same decisions as LPOP, mirrored for the tail.
+    void cmd_rpop(ClientConnection &conn, const std::vector<std::string> &args)
+    {
+        if (args.size() == 2)
+        {
+            auto result = g_list_store.rpop(args[1], 1);
+            if (!result.has_value() || result->empty())
+            {
+                send_null_bulk(conn);
+            }
+            else
+            {
+                send_bulk(conn, (*result)[0]);
+            }
+            return;
+        }
+
+        if (args.size() != 3)
+        {
+            send_wrong_arity(conn, "rpop");
+            return;
+        }
+
+        long long count = 0;
+        if (!parse_strict_ll(args[2], count))
+        {
+            send_error(conn, "ERR value is not an integer or out of range");
+            return;
+        }
+        if (count < 0)
+        {
+            send_error(conn, "ERR value is out of range, must be positive");
+            return;
+        }
+
+        auto result = g_list_store.rpop(args[1], count);
+        if (!result.has_value())
+        {
+            send_null_array(conn);
+        }
+        else
+        {
+            send_array(conn, *result);
+        }
+    }
+
+    // LRANGE key start stop
+    // Decision: Redis-style negative-index translation and clamping,
+    // delegated entirely to ListStore::lrange (see list_store.h/.cpp for
+    // the exact rule). Missing key -> empty array, not an error, matching
+    // real Redis.
+    void cmd_lrange(ClientConnection &conn, const std::vector<std::string> &args)
+    {
+        if (args.size() != 4)
+        {
+            send_wrong_arity(conn, "lrange");
+            return;
+        }
+        long long start = 0, stop = 0;
+        if (!parse_strict_ll(args[2], start) || !parse_strict_ll(args[3], stop))
+        {
+            send_error(conn, "ERR value is not an integer or out of range");
+            return;
+        }
+        send_array(conn, g_list_store.lrange(args[1], start, stop));
+    }
+
+    void cmd_llen(ClientConnection &conn, const std::vector<std::string> &args)
+    {
+        if (args.size() != 2)
+        {
+            send_wrong_arity(conn, "llen");
+            return;
+        }
+        send_integer(conn, g_list_store.llen(args[1]));
+    }
+
     const std::unordered_map<std::string, CommandSpec> &command_table()
     {
         static const std::unordered_map<std::string, CommandSpec> table = {
@@ -419,6 +587,12 @@ namespace
             {"HDEL", {cmd_hdel, true}},
             {"HGETALL", {cmd_hgetall, false}},
             {"HEXISTS", {cmd_hexists, false}},
+            {"LPUSH", {cmd_lpush, true}},
+            {"RPUSH", {cmd_rpush, true}},
+            {"LPOP", {cmd_lpop, true}},
+            {"RPOP", {cmd_rpop, true}},
+            {"LRANGE", {cmd_lrange, false}},
+            {"LLEN", {cmd_llen, false}},
         };
         return table;
     }
