@@ -737,6 +737,27 @@ namespace
         send_array(conn, reply);
     }
 
+    // ZREM key member [member ...]
+    // New this session (Phase 4 follow-up, deferred from Session 7):
+    // removes the given members from the sorted set. Replies with the
+    // count of members actually removed -- members not present are
+    // silently skipped, not an error, matching real Redis. Missing key ->
+    // 0, not an error. Mirrors HDEL's variadic-members arity shape
+    // (args[1]=key, args[2..]=members, at least one member required).
+    // Delegated entirely to ZsetStore::zrem, which also now handles
+    // empty-key erasure as a direct consequence of removal existing (see
+    // ZsetStore's own header comment).
+    void cmd_zrem(ClientConnection &conn, const std::vector<std::string> &args)
+    {
+        if (args.size() < 3)
+        {
+            send_wrong_arity(conn, "zrem");
+            return;
+        }
+        std::vector<std::string> members(args.begin() + 2, args.end());
+        send_integer(conn, g_zset_store.zrem(args[1], members));
+    }
+
     const std::unordered_map<std::string, CommandSpec> &command_table()
     {
         static const std::unordered_map<std::string, CommandSpec> table = {
@@ -768,6 +789,7 @@ namespace
             {"ZRANK", {cmd_zrank, false}},
             {"ZINCRBY", {cmd_zincrby, true}},
             {"ZRANGE", {cmd_zrange, false}},
+            {"ZREM", {cmd_zrem, true}},
         };
         return table;
     }

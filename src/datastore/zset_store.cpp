@@ -1,32 +1,30 @@
 #include "zset_store.h"
 
-long long ZsetStore::zadd(const std::string &key, const std::vector<std::pair<double, std::string>> &pairs)
+long long ZsetStore::zadd(const std::string &key,
+                          const std::vector<std::pair<double, std::string>> &pairs)
 {
-    ZsetEntry &entry = store_[key]; // creates if missing
+    ZsetEntry &entry = store_[key];
     long long added = 0;
 
-    for (const auto &p : pairs)
+    for (const auto &pr : pairs)
     {
-        double score = p.first;
-        const std::string &member = p.second;
+        double score = pr.first;
+        const std::string &member = pr.second;
 
         auto it = entry.scores.find(member);
         if (it == entry.scores.end())
         {
-            entry.scores.emplace(member, score);
+            entry.scores[member] = score;
             entry.sl.insert(score, member);
             ++added;
         }
         else if (it->second != score)
         {
-            // Re-scoring an existing member: must relocate it in the skip
-            // list (erase old (score, member), insert new) since SkipList's
-            // ordering key is (score, member) together, not member alone.
             entry.sl.erase(it->second, member);
             entry.sl.insert(score, member);
             it->second = score;
         }
-        // else: score unchanged, no-op (not counted, matches real Redis).
+        // same-score no-op: nothing to do.
     }
 
     return added;
@@ -34,34 +32,30 @@ long long ZsetStore::zadd(const std::string &key, const std::vector<std::pair<do
 
 std::optional<double> ZsetStore::zscore(const std::string &key, const std::string &member) const
 {
-    auto key_it = store_.find(key);
-    if (key_it == store_.end())
+    auto it = store_.find(key);
+    if (it == store_.end())
         return std::nullopt;
-    auto member_it = key_it->second.scores.find(member);
-    if (member_it == key_it->second.scores.end())
+    auto mit = it->second.scores.find(member);
+    if (mit == it->second.scores.end())
         return std::nullopt;
-    return member_it->second;
+    return mit->second;
 }
 
 std::optional<long long> ZsetStore::zrank(const std::string &key, const std::string &member) const
 {
-    auto key_it = store_.find(key);
-    if (key_it == store_.end())
+    auto it = store_.find(key);
+    if (it == store_.end())
         return std::nullopt;
-    auto member_it = key_it->second.scores.find(member);
-    if (member_it == key_it->second.scores.end())
+    auto mit = it->second.scores.find(member);
+    if (mit == it->second.scores.end())
         return std::nullopt;
 
-    auto rank = key_it->second.sl.getRank(member_it->second, member);
+    auto rank = it->second.sl.getRank(mit->second, member);
     if (!rank.has_value())
     {
-        // Should be unreachable: every member in `scores` has a
-        // corresponding (score, member) entry in `sl` by construction (zadd
-        // keeps them in lockstep). Not treated as a normal "not found" case
-        // if it ever happens -- surfaced as nullopt anyway since there's no
-        // exception-safe way to signal "internal inconsistency" through this
-        // interface, but worth noting this branch implies a bug elsewhere in
-        // ZsetStore, not a legitimate "member has no rank" state.
+        // Should be unreachable given zadd/zincrby/zrem keep scores_ and sl_
+        // in lockstep; if this ever triggers it implies an internal-
+        // consistency bug in ZsetStore, not a legitimate not-found case.
         return std::nullopt;
     }
     return static_cast<long long>(rank.value());
@@ -73,26 +67,27 @@ double ZsetStore::zincrby(const std::string &key, double increment, const std::s
     auto it = entry.scores.find(member);
     if (it == entry.scores.end())
     {
-        entry.scores.emplace(member, increment);
+        entry.scores[member] = increment;
         entry.sl.insert(increment, member);
         return increment;
     }
-    double new_score = it->second + increment;
+    double newScore = it->second + increment;
     entry.sl.erase(it->second, member);
-    entry.sl.insert(new_score, member);
-    it->second = new_score;
-    return new_score;
+    entry.sl.insert(newScore, member);
+    it->second = newScore;
+    return newScore;
 }
 
-std::vector<std::pair<std::string, double>> ZsetStore::zrange(const std::string &key, long long start, long long stop) const
+std::vector<std::pair<std::string, double>> ZsetStore::zrange(const std::string &key,
+                                                              long long start,
+                                                              long long stop) const
 {
     std::vector<std::pair<std::string, double>> result;
-
-    auto key_it = store_.find(key);
-    if (key_it == store_.end())
+    auto it = store_.find(key);
+    if (it == store_.end())
         return result;
 
-    long long len = static_cast<long long>(key_it->second.sl.length());
+    long long len = static_cast<long long>(it->second.sl.length());
     if (len == 0)
         return result;
 
@@ -107,17 +102,50 @@ std::vector<std::pair<std::string, double>> ZsetStore::zrange(const std::string 
     if (start > stop || start >= len)
         return result;
 
-    result.reserve(static_cast<size_t>(stop - start + 1));
-    for (long long rank = start; rank <= stop; ++rank)
+    for (long long i = start; i <= stop; ++i)
     {
-        const SkipListNode *node = key_it->second.sl.getByRank(static_cast<unsigned long>(rank));
-        // Should be unreachable given the clamping above already bounds rank
-        // to [0, len-1], same reasoning as the zrank nullopt branch.
-        if (node == nullptr)
-            break;
+        const SkipListNode *node = it->second.sl.getByRank(static_cast<unsigned long>(i));
+        if (!node)
+            break; // unreachable given bounds above; defensive only.
         result.emplace_back(node->member, node->score);
     }
     return result;
+}
+
+long long ZsetStore::zrem(const std::string &key, const std::vector<std::string> &members)
+{
+    auto it = store_.find(key);
+    if (it == store_.end())
+        return 0;
+
+    ZsetEntry &entry = it->second;
+    long long removed = 0;
+
+    for (const auto &member : members)
+    {
+        auto mit = entry.scores.find(member);
+        if (mit == entry.scores.end())
+            continue; // not present, silently skipped
+
+        bool erased = entry.sl.erase(mit->second, member);
+        // erased should always be true here given scores_/sl lockstep;
+        // if it's ever false that's an internal-consistency bug, not a
+        // legitimate not-found case -- still count the scores_ removal
+        // either way since that's the source of truth for membership.
+        (void)erased;
+        entry.scores.erase(mit);
+        ++removed;
+    }
+
+    // Direct consequence of zrem now existing: a zset key can become empty.
+    // Erase it entirely once its last member is removed, matching the
+    // HashStore/ListStore convention.
+    if (entry.scores.empty())
+    {
+        store_.erase(it);
+    }
+
+    return removed;
 }
 
 long long ZsetStore::zcard(const std::string &key) const

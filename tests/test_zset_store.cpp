@@ -177,6 +177,132 @@ namespace
         check(zs.exists("z1") == true, "exists true after zadd");
     }
 
+    // --- ZREM coverage (new: ZREM added as a Phase 4 follow-up, deferred
+    // from Session 7). ZsetStore had no removal path when the rest of this
+    // file was written -- these functions are additive, not replacements
+    // for anything above. ---
+
+    void test_zrem_basic()
+    {
+        ZsetStore zs;
+        zs.zadd("z1", {{1.0, "a"}, {2.0, "b"}, {3.0, "c"}});
+        long long removed = zs.zrem("z1", {"b"});
+        check(removed == 1, "zrem: removing one existing member returns count 1");
+        check(zs.zscore("z1", "b") == std::nullopt, "zrem: removed member no longer scored");
+        check(zs.zscore("z1", "a") == std::optional<double>(1.0), "zrem: untouched member unaffected");
+        check(zs.zcard("z1") == 2, "zrem: zcard reflects removal");
+    }
+
+    void test_zrem_nonexistent_member()
+    {
+        ZsetStore zs;
+        zs.zadd("z1", {{1.0, "a"}});
+        long long removed = zs.zrem("z1", {"nope"});
+        check(removed == 0, "zrem: removing a non-member returns count 0");
+        check(zs.zcard("z1") == 1, "zrem: key untouched when member wasn't present");
+    }
+
+    void test_zrem_missing_key()
+    {
+        ZsetStore zs;
+        long long removed = zs.zrem("missing_key", {"a"});
+        check(removed == 0, "zrem: missing key returns count 0, not an error");
+        check(zs.exists("missing_key") == false, "zrem: missing key still doesn't exist afterward");
+    }
+
+    void test_zrem_multiple_mixed_existence()
+    {
+        ZsetStore zs;
+        zs.zadd("z1", {{1.0, "a"}, {2.0, "b"}, {3.0, "c"}});
+        long long removed = zs.zrem("z1", {"a", "nope", "c"});
+        check(removed == 2, "zrem: only existing members among several are counted");
+        check(zs.zcard("z1") == 1, "zrem: only b remains after mixed removal");
+        check(zs.zscore("z1", "b") == std::optional<double>(2.0), "zrem: b's score unaffected by removal of others");
+    }
+
+    void test_zrem_empties_key()
+    {
+        ZsetStore zs;
+        zs.zadd("z1", {{1.0, "a"}, {2.0, "b"}});
+        zs.zrem("z1", {"a", "b"});
+        check(zs.exists("z1") == false, "zrem: key is erased once its last member is removed");
+        check(zs.zcard("z1") == 0, "zrem: zcard is 0 for a key erased by zrem");
+    }
+
+    void test_zrem_then_readd()
+    {
+        ZsetStore zs;
+        zs.zadd("z1", {{1.0, "a"}});
+        zs.zrem("z1", {"a"});
+        long long added = zs.zadd("z1", {{5.0, "a"}});
+        check(added == 1, "zrem then zadd: re-added member counts as new, not an update");
+        check(zs.zscore("z1", "a") == std::optional<double>(5.0), "zrem then zadd: fresh score correct");
+        check(zs.zrank("z1", "a") == std::optional<long long>(0), "zrem then zadd: rank correct for fresh single-member set");
+    }
+
+    void test_zrem_rank_shifts_for_remaining_members()
+    {
+        ZsetStore zs;
+        zs.zadd("z1", {{1.0, "a"}, {2.0, "b"}, {3.0, "c"}, {4.0, "d"}});
+        zs.zrem("z1", {"b"});
+        check(zs.zrank("z1", "a") == std::optional<long long>(0), "zrem rank shift: a stays rank 0");
+        check(zs.zrank("z1", "c") == std::optional<long long>(1), "zrem rank shift: c shifts down to rank 1");
+        check(zs.zrank("z1", "d") == std::optional<long long>(2), "zrem rank shift: d shifts down to rank 2");
+        auto range = zs.zrange("z1", 0, -1);
+        check(range.size() == 3, "zrem rank shift: zrange reflects 3 remaining members");
+    }
+
+    void test_zrem_large_scale_matches_manual_tracking()
+    {
+        // Exercises a true deletion at scale through the real ZsetStore API,
+        // now that ZREM exists -- the pre-ZREM large-scale test below could
+        // only simulate deletion via a large negative zincrby, since no
+        // removal path existed at the time it was written.
+        ZsetStore zs;
+        std::vector<std::pair<double, std::string>> entries;
+        for (int i = 0; i < 500; ++i)
+        {
+            entries.push_back({static_cast<double>(i), "m" + std::to_string(i)});
+        }
+        zs.zadd("big", entries);
+
+        std::vector<std::string> to_remove;
+        for (int i = 0; i < 500; i += 2)
+        {
+            to_remove.push_back("m" + std::to_string(i));
+        }
+        long long removed = zs.zrem("big", to_remove);
+        check(removed == 250, "zrem large scale: removed count matches (250 even-indexed members)");
+        check(zs.zcard("big") == 250, "zrem large scale: remaining count matches");
+
+        bool all_even_gone = true;
+        bool all_odd_present = true;
+        for (int i = 0; i < 500; ++i)
+        {
+            std::string m = "m" + std::to_string(i);
+            bool present = zs.zscore("big", m).has_value();
+            if (i % 2 == 0 && present)
+                all_even_gone = false;
+            if (i % 2 != 0 && !present)
+                all_odd_present = false;
+        }
+        check(all_even_gone, "zrem large scale: all even-indexed members removed");
+        check(all_odd_present, "zrem large scale: all odd-indexed members remain");
+
+        auto range = zs.zrange("big", 0, -1);
+        check(range.size() == 250, "zrem large scale: zrange size matches remaining count");
+        bool ascending_ok = true;
+        for (size_t i = 1; i < range.size(); ++i)
+        {
+            if (!(range[i - 1].second < range[i].second))
+            {
+                ascending_ok = false;
+                break;
+            }
+        }
+        check(ascending_ok, "zrem large scale: zrange remains correctly ascending after removals");
+    }
+
     void test_large_scale_1000_members()
     {
         // Plan-specified scale test at the ZsetStore level (mirrors
@@ -278,6 +404,14 @@ int main()
     test_zrange_start_after_stop();
     test_zrange_missing_key();
     test_zcard_and_exists();
+    test_zrem_basic();
+    test_zrem_nonexistent_member();
+    test_zrem_missing_key();
+    test_zrem_multiple_mixed_existence();
+    test_zrem_empties_key();
+    test_zrem_then_readd();
+    test_zrem_rank_shifts_for_remaining_members();
+    test_zrem_large_scale_matches_manual_tracking();
     test_large_scale_1000_members();
 
     std::cout << g_passed << "/" << g_total << " checks passed\n";
