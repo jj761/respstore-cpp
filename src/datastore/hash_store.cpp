@@ -1,27 +1,66 @@
 #include "datastore/hash_store.h"
 
+HashEntry *HashStore::find_valid(const std::string &key)
+{
+    auto it = store_.find(key);
+    if (it == store_.end())
+    {
+        return nullptr;
+    }
+    if (it->second.expires_at.has_value() &&
+        std::chrono::steady_clock::now() >= *it->second.expires_at)
+    {
+        store_.erase(it);
+        return nullptr;
+    }
+    return &it->second;
+}
+
+const HashEntry *HashStore::find_valid(const std::string &key) const
+{
+    auto it = store_.find(key);
+    if (it == store_.end())
+    {
+        return nullptr;
+    }
+    if (it->second.expires_at.has_value() &&
+        std::chrono::steady_clock::now() >= *it->second.expires_at)
+    {
+        return nullptr;
+    }
+    return &it->second;
+}
+
 bool HashStore::hset(const std::string &key, const std::string &field, const std::string &value)
 {
-    auto &fields = store_[key]; // creates an empty inner map if key is new
-    auto it = fields.find(field);
-    if (it != fields.end())
+    HashEntry *existing = find_valid(key);
+    if (existing == nullptr)
+    {
+        HashEntry &entry = store_[key];
+        entry.expires_at = std::nullopt;
+        entry.fields[field] = value;
+        return true;
+    }
+
+    auto it = existing->fields.find(field);
+    if (it != existing->fields.end())
     {
         it->second = value;
-        return false; // overwrote an existing field
+        return false;
     }
-    fields.emplace(field, value);
-    return true; // brand new field
+    existing->fields.emplace(field, value);
+    return true;
 }
 
 bool HashStore::hget(const std::string &key, const std::string &field, std::string &out_value) const
 {
-    auto key_it = store_.find(key);
-    if (key_it == store_.end())
+    const HashEntry *entry = find_valid(key);
+    if (entry == nullptr)
     {
         return false;
     }
-    auto field_it = key_it->second.find(field);
-    if (field_it == key_it->second.end())
+    auto field_it = entry->fields.find(field);
+    if (field_it == entry->fields.end())
     {
         return false;
     }
@@ -31,8 +70,8 @@ bool HashStore::hget(const std::string &key, const std::string &field, std::stri
 
 size_t HashStore::hdel(const std::string &key, const std::vector<std::string> &fields)
 {
-    auto key_it = store_.find(key);
-    if (key_it == store_.end())
+    HashEntry *entry = find_valid(key);
+    if (entry == nullptr)
     {
         return 0;
     }
@@ -40,12 +79,12 @@ size_t HashStore::hdel(const std::string &key, const std::vector<std::string> &f
     size_t removed = 0;
     for (const auto &field : fields)
     {
-        removed += key_it->second.erase(field);
+        removed += entry->fields.erase(field);
     }
 
-    if (key_it->second.empty())
+    if (entry->fields.empty())
     {
-        store_.erase(key_it); // no lingering empty hash, matches real Redis
+        store_.erase(key);
     }
 
     return removed;
@@ -53,27 +92,68 @@ size_t HashStore::hdel(const std::string &key, const std::vector<std::string> &f
 
 bool HashStore::hexists(const std::string &key, const std::string &field) const
 {
-    auto key_it = store_.find(key);
-    if (key_it == store_.end())
+    const HashEntry *entry = find_valid(key);
+    if (entry == nullptr)
     {
         return false;
     }
-    return key_it->second.find(field) != key_it->second.end();
+    return entry->fields.find(field) != entry->fields.end();
 }
 
 std::vector<std::string> HashStore::hgetall(const std::string &key) const
 {
     std::vector<std::string> out;
-    auto key_it = store_.find(key);
-    if (key_it == store_.end())
+    const HashEntry *entry = find_valid(key);
+    if (entry == nullptr)
     {
-        return out; // empty vector -> "*0\r\n", not a missing-key nil
+        return out;
     }
-    out.reserve(key_it->second.size() * 2);
-    for (const auto &[field, value] : key_it->second)
+    out.reserve(entry->fields.size() * 2);
+    for (const auto &[field, value] : entry->fields)
     {
         out.push_back(field);
         out.push_back(value);
     }
     return out;
+}
+
+bool HashStore::exists(const std::string &key) const
+{
+    return find_valid(key) != nullptr;
+}
+
+bool HashStore::del(const std::string &key)
+{
+    return store_.erase(key) > 0;
+}
+
+bool HashStore::expire(const std::string &key, long long seconds)
+{
+    HashEntry *entry = find_valid(key);
+    if (entry == nullptr)
+    {
+        return false;
+    }
+    entry->expires_at = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    return true;
+}
+
+long long HashStore::ttl(const std::string &key)
+{
+    HashEntry *entry = find_valid(key);
+    if (entry == nullptr)
+    {
+        return -2;
+    }
+    if (!entry->expires_at.has_value())
+    {
+        return -1;
+    }
+    auto remaining = *entry->expires_at - std::chrono::steady_clock::now();
+    auto secs = std::chrono::duration_cast<std::chrono::seconds>(remaining);
+    if (secs.count() <= 0)
+    {
+        secs = std::chrono::seconds(1);
+    }
+    return secs.count();
 }
