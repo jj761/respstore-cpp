@@ -5,9 +5,10 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <chrono>
 
 // ListStore: backs LPUSH/RPUSH/LPOP/RPOP/LRANGE/LLEN.
-// One std::deque<std::string> per key, stored in an unordered_map.
+// One ListEntry (deque + optional TTL) per key, stored in an unordered_map.
 //
 // Key lifecycle: a key only exists in the map while its deque is non-empty.
 // Any operation that pops the last element erases the map entry. This
@@ -16,6 +17,17 @@
 // rather than "a list of length 0". Mirrors HashStore's key-lifecycle
 // convention (Phase 4, Session 5) for the same reason: consistency across
 // datastore/*.h so command_dispatch.cpp treats all types uniformly.
+//
+// TTL support mirrors HashStore's pattern (unified keyspace/TTL effort):
+// lazy eviction only via find_valid, no active sweep. Pushing onto an
+// existing, non-expired key preserves that key's TTL; pushing onto a
+// brand-new or just-expired key starts with no TTL.
+struct ListEntry
+{
+    std::deque<std::string> items;
+    std::optional<std::chrono::steady_clock::time_point> expires_at;
+};
+
 class ListStore
 {
 public:
@@ -64,9 +76,23 @@ public:
     // True if the key currently holds a (non-empty, by construction) list.
     bool exists(const std::string &key) const;
 
+    // True if key existed (expired-but-lingering counts) and was removed.
+    bool del(const std::string &key);
+
+    // False if key doesn't exist or is already expired. Otherwise sets the
+    // key's TTL to `seconds` from now and returns true.
+    bool expire(const std::string &key, long long seconds);
+
+    // -2 if key doesn't exist. -1 if key exists with no TTL set. Otherwise
+    // seconds remaining (minimum 1, per HashStore's truncation convention).
+    long long ttl(const std::string &key);
+
 private:
-    std::unordered_map<std::string, std::deque<std::string>> store_;
+    std::unordered_map<std::string, ListEntry> store_;
 
     // Shared pop logic for lpop/rpop; `from_left` selects which end.
     std::optional<std::vector<std::string>> pop_impl(const std::string &key, long long count, bool from_left);
+
+    ListEntry *find_valid(const std::string &key);
+    const ListEntry *find_valid(const std::string &key) const;
 };

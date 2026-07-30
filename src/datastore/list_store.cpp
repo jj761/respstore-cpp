@@ -44,24 +44,61 @@ namespace
     }
 } // namespace
 
+ListEntry *ListStore::find_valid(const std::string &key)
+{
+    auto it = store_.find(key);
+    if (it == store_.end())
+    {
+        return nullptr;
+    }
+    if (it->second.expires_at.has_value() &&
+        std::chrono::steady_clock::now() >= *it->second.expires_at)
+    {
+        store_.erase(it);
+        return nullptr;
+    }
+    return &it->second;
+}
+
+const ListEntry *ListStore::find_valid(const std::string &key) const
+{
+    auto it = store_.find(key);
+    if (it == store_.end())
+    {
+        return nullptr;
+    }
+    if (it->second.expires_at.has_value() &&
+        std::chrono::steady_clock::now() >= *it->second.expires_at)
+    {
+        // Const overload cannot erase. See HashStore's identical const
+        // find_valid for the same rationale: an expired-but-not-yet-swept
+        // key is treated as absent for this lookup, entry lingers until
+        // the next non-const access evicts it.
+        return nullptr;
+    }
+    return &it->second;
+}
+
 long long ListStore::lpush(const std::string &key, const std::vector<std::string> &values)
 {
-    auto &dq = store_[key];
+    find_valid(key); // evict if expired; no-op otherwise
+    auto &entry = store_[key];
     for (const auto &v : values)
     {
-        dq.push_front(v);
+        entry.items.push_front(v);
     }
-    return static_cast<long long>(dq.size());
+    return static_cast<long long>(entry.items.size());
 }
 
 long long ListStore::rpush(const std::string &key, const std::vector<std::string> &values)
 {
-    auto &dq = store_[key];
+    find_valid(key); // evict if expired; no-op otherwise
+    auto &entry = store_[key];
     for (const auto &v : values)
     {
-        dq.push_back(v);
+        entry.items.push_back(v);
     }
-    return static_cast<long long>(dq.size());
+    return static_cast<long long>(entry.items.size());
 }
 
 std::optional<std::vector<std::string>> ListStore::pop_impl(const std::string &key, long long count, bool from_left)
@@ -71,16 +108,16 @@ std::optional<std::vector<std::string>> ListStore::pop_impl(const std::string &k
     // protocol-validation one. Debug-build guard only.
     assert(count >= 0);
 
-    auto it = store_.find(key);
-    if (it == store_.end())
+    ListEntry *entry = find_valid(key);
+    if (entry == nullptr)
     {
-        // Missing key: nullopt regardless of count, including count == 0.
-        // Matches real Redis: LPOP/RPOP on a missing key is nil whether or
-        // not a count was given.
+        // Missing (or expired) key: nullopt regardless of count, including
+        // count == 0. Matches real Redis: LPOP/RPOP on a missing key is nil
+        // whether or not a count was given.
         return std::nullopt;
     }
 
-    auto &dq = it->second;
+    auto &dq = entry->items;
     std::vector<std::string> result;
     long long to_pop = std::min<long long>(count, static_cast<long long>(dq.size()));
     result.reserve(static_cast<size_t>(to_pop));
@@ -101,7 +138,7 @@ std::optional<std::vector<std::string>> ListStore::pop_impl(const std::string &k
 
     if (dq.empty())
     {
-        store_.erase(it);
+        store_.erase(key);
     }
 
     return result;
@@ -119,13 +156,13 @@ std::optional<std::vector<std::string>> ListStore::rpop(const std::string &key, 
 
 std::vector<std::string> ListStore::lrange(const std::string &key, long long start, long long stop) const
 {
-    auto it = store_.find(key);
-    if (it == store_.end())
+    const ListEntry *entry = find_valid(key);
+    if (entry == nullptr)
     {
         return {};
     }
 
-    const auto &dq = it->second;
+    const auto &dq = entry->items;
     auto range = translate_range(start, stop, static_cast<long long>(dq.size()));
     if (!range)
     {
@@ -143,15 +180,51 @@ std::vector<std::string> ListStore::lrange(const std::string &key, long long sta
 
 long long ListStore::llen(const std::string &key) const
 {
-    auto it = store_.find(key);
-    if (it == store_.end())
+    const ListEntry *entry = find_valid(key);
+    if (entry == nullptr)
     {
         return 0;
     }
-    return static_cast<long long>(it->second.size());
+    return static_cast<long long>(entry->items.size());
 }
 
 bool ListStore::exists(const std::string &key) const
 {
-    return store_.find(key) != store_.end();
+    return find_valid(key) != nullptr;
+}
+
+bool ListStore::del(const std::string &key)
+{
+    return store_.erase(key) > 0;
+}
+
+bool ListStore::expire(const std::string &key, long long seconds)
+{
+    ListEntry *entry = find_valid(key);
+    if (entry == nullptr)
+    {
+        return false;
+    }
+    entry->expires_at = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    return true;
+}
+
+long long ListStore::ttl(const std::string &key)
+{
+    ListEntry *entry = find_valid(key);
+    if (entry == nullptr)
+    {
+        return -2;
+    }
+    if (!entry->expires_at.has_value())
+    {
+        return -1;
+    }
+    auto remaining = *entry->expires_at - std::chrono::steady_clock::now();
+    auto secs = std::chrono::duration_cast<std::chrono::seconds>(remaining);
+    if (secs.count() <= 0)
+    {
+        secs = std::chrono::seconds(1);
+    }
+    return secs.count();
 }
