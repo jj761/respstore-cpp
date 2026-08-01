@@ -5,6 +5,7 @@
 #include <vector>
 #include <optional>
 #include <utility>
+#include <chrono>
 
 #include "../skiplist.h"
 
@@ -43,12 +44,28 @@ public:
     long long zcard(const std::string &key) const;
     bool exists(const std::string &key) const;
 
+    // True if key existed (expired-but-lingering counts) and was removed.
+    bool del(const std::string &key);
+
+    // False if key doesn't exist or is already expired. Otherwise sets the
+    // key's TTL to `seconds` from now and returns true.
+    bool expire(const std::string &key, long long seconds);
+
+    // -2 if key doesn't exist. -1 if key exists with no TTL set. Otherwise
+    // seconds remaining (minimum 1, per HashStore/ListStore's truncation
+    // convention).
+    long long ttl(const std::string &key);
+
 private:
     struct ZsetEntry
     {
         std::unordered_map<std::string, double> scores; // O(1) ZSCORE/existence lookup
         SkipList sl;                                    // ordered view for ZRANGE/ZRANK
+        std::optional<std::chrono::steady_clock::time_point> expires_at;
     };
 
     std::unordered_map<std::string, ZsetEntry> store_;
+
+    ZsetEntry *find_valid(const std::string &key);
+    const ZsetEntry *find_valid(const std::string &key) const;
 };

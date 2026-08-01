@@ -1,8 +1,43 @@
 #include "zset_store.h"
 
+ZsetStore::ZsetEntry *ZsetStore::find_valid(const std::string &key)
+{
+    auto it = store_.find(key);
+    if (it == store_.end())
+    {
+        return nullptr;
+    }
+    if (it->second.expires_at.has_value() &&
+        std::chrono::steady_clock::now() >= *it->second.expires_at)
+    {
+        store_.erase(it);
+        return nullptr;
+    }
+    return &it->second;
+}
+
+const ZsetStore::ZsetEntry *ZsetStore::find_valid(const std::string &key) const
+{
+    auto it = store_.find(key);
+    if (it == store_.end())
+    {
+        return nullptr;
+    }
+    if (it->second.expires_at.has_value() &&
+        std::chrono::steady_clock::now() >= *it->second.expires_at)
+    {
+        // Const overload cannot erase. Same rationale as HashStore/ListStore:
+        // an expired-but-not-yet-swept key is treated as absent for this
+        // lookup, entry lingers until the next non-const access evicts it.
+        return nullptr;
+    }
+    return &it->second;
+}
+
 long long ZsetStore::zadd(const std::string &key,
                           const std::vector<std::pair<double, std::string>> &pairs)
 {
+    find_valid(key); // evict if expired; no-op otherwise
     ZsetEntry &entry = store_[key];
     long long added = 0;
 
@@ -32,25 +67,25 @@ long long ZsetStore::zadd(const std::string &key,
 
 std::optional<double> ZsetStore::zscore(const std::string &key, const std::string &member) const
 {
-    auto it = store_.find(key);
-    if (it == store_.end())
+    const ZsetEntry *entry = find_valid(key);
+    if (entry == nullptr)
         return std::nullopt;
-    auto mit = it->second.scores.find(member);
-    if (mit == it->second.scores.end())
+    auto mit = entry->scores.find(member);
+    if (mit == entry->scores.end())
         return std::nullopt;
     return mit->second;
 }
 
 std::optional<long long> ZsetStore::zrank(const std::string &key, const std::string &member) const
 {
-    auto it = store_.find(key);
-    if (it == store_.end())
+    const ZsetEntry *entry = find_valid(key);
+    if (entry == nullptr)
         return std::nullopt;
-    auto mit = it->second.scores.find(member);
-    if (mit == it->second.scores.end())
+    auto mit = entry->scores.find(member);
+    if (mit == entry->scores.end())
         return std::nullopt;
 
-    auto rank = it->second.sl.getRank(mit->second, member);
+    auto rank = entry->sl.getRank(mit->second, member);
     if (!rank.has_value())
     {
         // Should be unreachable given zadd/zincrby/zrem keep scores_ and sl_
@@ -63,6 +98,7 @@ std::optional<long long> ZsetStore::zrank(const std::string &key, const std::str
 
 double ZsetStore::zincrby(const std::string &key, double increment, const std::string &member)
 {
+    find_valid(key); // evict if expired; no-op otherwise
     ZsetEntry &entry = store_[key];
     auto it = entry.scores.find(member);
     if (it == entry.scores.end())
@@ -83,11 +119,11 @@ std::vector<std::pair<std::string, double>> ZsetStore::zrange(const std::string 
                                                               long long stop) const
 {
     std::vector<std::pair<std::string, double>> result;
-    auto it = store_.find(key);
-    if (it == store_.end())
+    const ZsetEntry *entry = find_valid(key);
+    if (entry == nullptr)
         return result;
 
-    long long len = static_cast<long long>(it->second.sl.length());
+    long long len = static_cast<long long>(entry->sl.length());
     if (len == 0)
         return result;
 
@@ -104,7 +140,7 @@ std::vector<std::pair<std::string, double>> ZsetStore::zrange(const std::string 
 
     for (long long i = start; i <= stop; ++i)
     {
-        const SkipListNode *node = it->second.sl.getByRank(static_cast<unsigned long>(i));
+        const SkipListNode *node = entry->sl.getByRank(static_cast<unsigned long>(i));
         if (!node)
             break; // unreachable given bounds above; defensive only.
         result.emplace_back(node->member, node->score);
@@ -114,35 +150,34 @@ std::vector<std::pair<std::string, double>> ZsetStore::zrange(const std::string 
 
 long long ZsetStore::zrem(const std::string &key, const std::vector<std::string> &members)
 {
-    auto it = store_.find(key);
-    if (it == store_.end())
+    ZsetEntry *entry = find_valid(key);
+    if (entry == nullptr)
         return 0;
 
-    ZsetEntry &entry = it->second;
     long long removed = 0;
 
     for (const auto &member : members)
     {
-        auto mit = entry.scores.find(member);
-        if (mit == entry.scores.end())
+        auto mit = entry->scores.find(member);
+        if (mit == entry->scores.end())
             continue; // not present, silently skipped
 
-        bool erased = entry.sl.erase(mit->second, member);
+        bool erased = entry->sl.erase(mit->second, member);
         // erased should always be true here given scores_/sl lockstep;
         // if it's ever false that's an internal-consistency bug, not a
         // legitimate not-found case -- still count the scores_ removal
         // either way since that's the source of truth for membership.
         (void)erased;
-        entry.scores.erase(mit);
+        entry->scores.erase(mit);
         ++removed;
     }
 
     // Direct consequence of zrem now existing: a zset key can become empty.
     // Erase it entirely once its last member is removed, matching the
     // HashStore/ListStore convention.
-    if (entry.scores.empty())
+    if (entry->scores.empty())
     {
-        store_.erase(it);
+        store_.erase(key);
     }
 
     return removed;
@@ -150,13 +185,49 @@ long long ZsetStore::zrem(const std::string &key, const std::vector<std::string>
 
 long long ZsetStore::zcard(const std::string &key) const
 {
-    auto it = store_.find(key);
-    if (it == store_.end())
+    const ZsetEntry *entry = find_valid(key);
+    if (entry == nullptr)
         return 0;
-    return static_cast<long long>(it->second.sl.length());
+    return static_cast<long long>(entry->sl.length());
 }
 
 bool ZsetStore::exists(const std::string &key) const
 {
-    return store_.find(key) != store_.end();
+    return find_valid(key) != nullptr;
+}
+
+bool ZsetStore::del(const std::string &key)
+{
+    return store_.erase(key) > 0;
+}
+
+bool ZsetStore::expire(const std::string &key, long long seconds)
+{
+    ZsetEntry *entry = find_valid(key);
+    if (entry == nullptr)
+    {
+        return false;
+    }
+    entry->expires_at = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    return true;
+}
+
+long long ZsetStore::ttl(const std::string &key)
+{
+    ZsetEntry *entry = find_valid(key);
+    if (entry == nullptr)
+    {
+        return -2;
+    }
+    if (!entry->expires_at.has_value())
+    {
+        return -1;
+    }
+    auto remaining = *entry->expires_at - std::chrono::steady_clock::now();
+    auto secs = std::chrono::duration_cast<std::chrono::seconds>(remaining);
+    if (secs.count() <= 0)
+    {
+        secs = std::chrono::seconds(1);
+    }
+    return secs.count();
 }
