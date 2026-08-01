@@ -22,6 +22,39 @@ namespace
     ListStore g_list_store;
     ZsetStore g_zset_store;
 
+    // Cross-type keyspace lookup for DEL/EXISTS/EXPIRE/TTL/TYPE.
+    //
+    // The four stores are independent maps -- nothing prevents the same key
+    // string from existing in more than one store simultaneously (e.g. SET
+    // foo bar followed by LPUSH foo x both succeed today). That's a known,
+    // deliberately out-of-scope gap (see project notes), not something this
+    // helper fixes. What this helper does is give DEL/EXISTS/EXPIRE/TTL/TYPE
+    // deterministic behavior if that ever happens: fixed check order
+    // string -> hash -> list -> zset, act on the first match only. In the
+    // expected/normal case (a key belongs to exactly one store) this is
+    // just a plain single-store lookup.
+    enum class KeyType
+    {
+        None,
+        String,
+        Hash,
+        List,
+        Zset
+    };
+
+    KeyType find_key_type(const std::string &key)
+    {
+        if (g_string_store.exists(key))
+            return KeyType::String;
+        if (g_hash_store.exists(key))
+            return KeyType::Hash;
+        if (g_list_store.exists(key))
+            return KeyType::List;
+        if (g_zset_store.exists(key))
+            return KeyType::Zset;
+        return KeyType::None;
+    }
+
     std::string to_upper(const std::string &s)
     {
         std::string out = s;
@@ -254,9 +287,27 @@ namespace
         long long count = 0;
         for (size_t i = 1; i < args.size(); ++i)
         {
-            if (g_string_store.del(args[i]))
+            const std::string &key = args[i];
+            switch (find_key_type(key))
             {
-                ++count;
+            case KeyType::String:
+                if (g_string_store.del(key))
+                    ++count;
+                break;
+            case KeyType::Hash:
+                if (g_hash_store.del(key))
+                    ++count;
+                break;
+            case KeyType::List:
+                if (g_list_store.del(key))
+                    ++count;
+                break;
+            case KeyType::Zset:
+                if (g_zset_store.del(key))
+                    ++count;
+                break;
+            case KeyType::None:
+                break;
             }
         }
         send_integer(conn, count);
@@ -272,7 +323,7 @@ namespace
         long long count = 0;
         for (size_t i = 1; i < args.size(); ++i)
         {
-            if (g_string_store.exists(args[i]))
+            if (find_key_type(args[i]) != KeyType::None)
             {
                 ++count;
             }
@@ -293,7 +344,27 @@ namespace
             send_error(conn, "ERR value is not an integer or out of range");
             return;
         }
-        send_integer(conn, g_string_store.expire(args[1], seconds) ? 1 : 0);
+        const std::string &key = args[1];
+        bool ok = false;
+        switch (find_key_type(key))
+        {
+        case KeyType::String:
+            ok = g_string_store.expire(key, seconds);
+            break;
+        case KeyType::Hash:
+            ok = g_hash_store.expire(key, seconds);
+            break;
+        case KeyType::List:
+            ok = g_list_store.expire(key, seconds);
+            break;
+        case KeyType::Zset:
+            ok = g_zset_store.expire(key, seconds);
+            break;
+        case KeyType::None:
+            ok = false;
+            break;
+        }
+        send_integer(conn, ok ? 1 : 0);
     }
 
     void cmd_ttl(ClientConnection &conn, const std::vector<std::string> &args)
@@ -303,7 +374,27 @@ namespace
             send_wrong_arity(conn, "ttl");
             return;
         }
-        send_integer(conn, g_string_store.ttl(args[1]));
+        const std::string &key = args[1];
+        long long result = -2;
+        switch (find_key_type(key))
+        {
+        case KeyType::String:
+            result = g_string_store.ttl(key);
+            break;
+        case KeyType::Hash:
+            result = g_hash_store.ttl(key);
+            break;
+        case KeyType::List:
+            result = g_list_store.ttl(key);
+            break;
+        case KeyType::Zset:
+            result = g_zset_store.ttl(key);
+            break;
+        case KeyType::None:
+            result = -2;
+            break;
+        }
+        send_integer(conn, result);
     }
 
     void cmd_incr(ClientConnection &conn, const std::vector<std::string> &args)
@@ -609,9 +700,8 @@ namespace
 
     // ZADD key score member [score member ...]
     // Decision: only the base form -- no NX/XX/GT/LT/CH flags (out of scope
-    // per the plan's one-line spec; see ZsetStore's own scope note on why
-    // ZREM is also absent). Replies with the count of newly added members,
-    // matching real Redis's default (unflagged) ZADD.
+    // per the plan's one-line spec). Replies with the count of newly added
+    // members, matching real Redis's default (unflagged) ZADD.
     void cmd_zadd(ClientConnection &conn, const std::vector<std::string> &args)
     {
         if (args.size() < 4 || (args.size() - 2) % 2 != 0)
@@ -738,15 +828,13 @@ namespace
     }
 
     // ZREM key member [member ...]
-    // New this session (Phase 4 follow-up, deferred from Session 7):
-    // removes the given members from the sorted set. Replies with the
+    // Removes the given members from the sorted set. Replies with the
     // count of members actually removed -- members not present are
     // silently skipped, not an error, matching real Redis. Missing key ->
     // 0, not an error. Mirrors HDEL's variadic-members arity shape
     // (args[1]=key, args[2..]=members, at least one member required).
-    // Delegated entirely to ZsetStore::zrem, which also now handles
-    // empty-key erasure as a direct consequence of removal existing (see
-    // ZsetStore's own header comment).
+    // Delegated entirely to ZsetStore::zrem, which also handles
+    // empty-key erasure as a direct consequence of removal existing.
     void cmd_zrem(ClientConnection &conn, const std::vector<std::string> &args)
     {
         if (args.size() < 3)
@@ -756,6 +844,37 @@ namespace
         }
         std::vector<std::string> members(args.begin() + 2, args.end());
         send_integer(conn, g_zset_store.zrem(args[1], members));
+    }
+
+    // TYPE key
+    // New command: reports which store currently holds the key, as a
+    // simple string (matches real Redis's TYPE reply format -- +string,
+    // +hash, +list, +zset, +none -- not a bulk string). Read-only.
+    void cmd_type(ClientConnection &conn, const std::vector<std::string> &args)
+    {
+        if (args.size() != 2)
+        {
+            send_wrong_arity(conn, "type");
+            return;
+        }
+        switch (find_key_type(args[1]))
+        {
+        case KeyType::String:
+            send_simple(conn, "string");
+            break;
+        case KeyType::Hash:
+            send_simple(conn, "hash");
+            break;
+        case KeyType::List:
+            send_simple(conn, "list");
+            break;
+        case KeyType::Zset:
+            send_simple(conn, "zset");
+            break;
+        case KeyType::None:
+            send_simple(conn, "none");
+            break;
+        }
     }
 
     const std::unordered_map<std::string, CommandSpec> &command_table()
@@ -769,6 +888,7 @@ namespace
             {"EXISTS", {cmd_exists, false}},
             {"EXPIRE", {cmd_expire, true}},
             {"TTL", {cmd_ttl, false}},
+            {"TYPE", {cmd_type, false}},
             {"INCR", {cmd_incr, true}},
             {"DECR", {cmd_decr, true}},
             {"APPEND", {cmd_append, true}},
