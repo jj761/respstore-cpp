@@ -15,8 +15,8 @@ HashEntry *HashStore::find_valid(const std::string &key)
     }
     return &it->second;
 }
-
-const HashEntry *HashStore::find_valid(const std::string &key) const
+const HashEntry *
+HashStore::find_valid(const std::string &key) const
 {
     auto it = store_.find(key);
     if (it == store_.end())

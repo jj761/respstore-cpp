@@ -3,6 +3,7 @@
 #include "datastore/hash_store.h"
 #include "datastore/list_store.h"
 #include "datastore/zset_store.h"
+#include "aof.h"
 
 #include <algorithm>
 #include <cctype>
@@ -22,13 +23,13 @@ namespace
     ListStore g_list_store;
     ZsetStore g_zset_store;
 
-    // Cross-type keyspace lookup for DEL/EXISTS/EXPIRE/TTL/TYPE.
+    // Cross-type keyspace lookup for DEL/EXISTS/EXPIRE/TTL/TYPE/PEXPIREAT.
     //
     // The four stores are independent maps -- nothing prevents the same key
     // string from existing in more than one store simultaneously (e.g. SET
     // foo bar followed by LPUSH foo x both succeed today). That's a known,
     // deliberately out-of-scope gap (see project notes), not something this
-    // helper fixes. What this helper does is give DEL/EXISTS/EXPIRE/TTL/TYPE
+    // helper fixes. What this helper does is give these commands
     // deterministic behavior if that ever happens: fixed check order
     // string -> hash -> list -> zset, act on the first match only. In the
     // expected/normal case (a key belongs to exactly one store) this is
@@ -78,13 +79,7 @@ namespace
     void send_integer(ClientConnection &conn, long long n) { conn.write_buffer += encode_integer(n); }
     void send_bulk(ClientConnection &conn, const std::string &s) { conn.write_buffer += encode_bulk_string(s); }
     void send_null_bulk(ClientConnection &conn) { conn.write_buffer += encode_null_bulk_string(); }
-    // New: HGETALL is the first real consumer of encode_resp_array (was declared
-    // since Phase 2/Session 3 but unused by any handler until now).
     void send_array(ClientConnection &conn, const std::vector<std::string> &items) { conn.write_buffer += encode_resp_array(items); }
-    // New (Phase 4 list sub-phase): first real consumer of encode_null_array,
-    // declared since Phase 2 alongside encode_resp_array but unused until
-    // LPOP/RPOP with an explicit count needed to distinguish "key doesn't
-    // exist" (nil array) from "key exists but count was 0" (empty array).
     void send_null_array(ClientConnection &conn) { conn.write_buffer += encode_null_array(); }
 
     void send_wrong_arity(ClientConnection &conn, const std::string &command_name)
@@ -102,10 +97,6 @@ namespace
         return result.ec == std::errc() && result.ptr == s.data() + s.size();
     }
 
-    // New (Phase 4 zset sub-phase): strict double parse for ZADD's score
-    // arguments and ZINCRBY's increment argument. Same all-or-nothing
-    // contract as parse_strict_ll -- the entire token must parse as a
-    // float, no partial/trailing-garbage acceptance.
     bool parse_strict_double(const std::string &s, double &out)
     {
         if (s.empty())
@@ -116,15 +107,6 @@ namespace
         return result.ec == std::errc() && result.ptr == s.data() + s.size();
     }
 
-    // New (Phase 4 zset sub-phase): renders a score for ZSCORE/ZINCRBY/
-    // ZRANGE WITHSCORES replies. Integer-valued doubles render without a
-    // decimal point ("5", not "5.0"); everything else uses 17-digit
-    // precision. NOT byte-identical to real Redis's internal
-    // shortest-round-trip double formatter -- correct and round-trippable,
-    // but a direct diff against real redis-cli output could show
-    // differences in edge cases (e.g. very large magnitudes exceeding
-    // long long range fall through to the ostringstream branch rather than
-    // the integer-literal branch).
     std::string format_double(double d)
     {
         if (d == static_cast<double>(static_cast<long long>(d)))
@@ -136,7 +118,23 @@ namespace
         return oss.str();
     }
 
-    void aof_log_if_enabled(const std::vector<std::string> &args) { (void)args; }
+    // New (Phase 5 AOF): current wall-clock time in milliseconds since the
+    // Unix epoch, used only for computing PEXPIREAT's absolute timestamp.
+    // Deliberately system_clock, not steady_clock -- steady_clock has no
+    // defined relationship to wall-clock time (see string_store.h's own
+    // comment on this), so it cannot produce a timestamp that means
+    // anything on a fresh process after a restart. This is a genuinely
+    // separate clock reading from the steady_clock-based expires_at each
+    // store computes for its own live in-memory TTL tracking; the two are
+    // not expected to agree bit-for-bit, only to represent the same
+    // real-world instant.
+    long long wall_clock_now_ms()
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    }
+
     void propagate_to_followers(const std::vector<std::string> &args) { (void)args; }
 
     // --- Command handlers -------------------------------------------------
@@ -166,6 +164,32 @@ namespace
         send_bulk(conn, args[1]);
     }
 
+    // SET key value [EX seconds | PX milliseconds] [NX | XX]
+    //
+    // AOF logging (Phase 5): SET self-logs (CommandSpec::self_logs_aof =
+    // true for this command; execute_command() does NOT also log it
+    // generically). This is necessary, not a style choice: NX/XX can make
+    // this handler return without ever calling g_string_store.set() (e.g.
+    // SET ... NX on a key that already exists). If execute_command() had
+    // instead logged the raw args generically after every is_write
+    // handler runs, or if this function queried the store's ttl() after
+    // the fact to decide what to log, either approach would risk logging
+    // a mutation that never happened, or -- worse, in the query-after
+    // case -- attaching a bogus PEXPIREAT derived from some *other*,
+    // pre-existing key's unrelated TTL. Logging happens here, inline,
+    // only once we know a real mutation occurred, using the exact
+    // ex_seconds/px_millis values already parsed above -- not a second,
+    // possibly-inconsistent read of anything.
+    //
+    // EX/PX are relative durations and are never logged verbatim: they are
+    // rewritten into a separate PEXPIREAT entry using an absolute
+    // wall-clock timestamp (wall_clock_now_ms() + the parsed duration), so
+    // AOF replay restores the real remaining TTL rather than restarting
+    // the full original duration at replay time. The stored SET entry
+    // itself has its flags (EX/PX/NX/XX) stripped down to plain
+    // "SET key value" before logging -- replay doesn't need NX/XX once we
+    // already know the write succeeded, and the TTL is carried separately
+    // by the PEXPIREAT entry, not by EX/PX on the logged SET.
     void cmd_set(ClientConnection &conn, const std::vector<std::string> &args)
     {
         if (args.size() < 3)
@@ -256,6 +280,20 @@ namespace
         }
 
         g_string_store.set(key, value, expires_at);
+
+        // Real mutation confirmed past this point -- safe to log.
+        aof_log({"SET", key, value});
+        if (has_ex)
+        {
+            long long abs_ms = wall_clock_now_ms() + ex_seconds * 1000;
+            aof_log({"PEXPIREAT", key, std::to_string(abs_ms)});
+        }
+        else if (has_px)
+        {
+            long long abs_ms = wall_clock_now_ms() + px_millis;
+            aof_log({"PEXPIREAT", key, std::to_string(abs_ms)});
+        }
+
         send_simple(conn, "OK");
     }
 
@@ -331,6 +369,15 @@ namespace
         send_integer(conn, count);
     }
 
+    // EXPIRE key seconds
+    //
+    // AOF logging (Phase 5): EXPIRE self-logs (CommandSpec::self_logs_aof =
+    // true), same rationale as SET above. EXPIRE's seconds argument is
+    // relative to "now" -- logging it verbatim and replaying it later
+    // would restart the full original duration at replay time instead of
+    // restoring the real remaining TTL. Only logged when expire() actually
+    // returns true (a real key was found and mutated); a false return
+    // (missing key) logs nothing, since nothing happened.
     void cmd_expire(ClientConnection &conn, const std::vector<std::string> &args)
     {
         if (args.size() != 3)
@@ -344,6 +391,78 @@ namespace
             send_error(conn, "ERR value is not an integer or out of range");
             return;
         }
+        const std::string &key = args[1];
+        bool ok = false;
+        switch (find_key_type(key))
+        {
+        case KeyType::String:
+            ok = g_string_store.expire(key, seconds);
+            break;
+        case KeyType::Hash:
+            ok = g_hash_store.expire(key, seconds);
+            break;
+        case KeyType::List:
+            ok = g_list_store.expire(key, seconds);
+            break;
+        case KeyType::Zset:
+            ok = g_zset_store.expire(key, seconds);
+            break;
+        case KeyType::None:
+            ok = false;
+            break;
+        }
+
+        if (ok)
+        {
+            long long abs_ms = wall_clock_now_ms() + seconds * 1000;
+            aof_log({"PEXPIREAT", key, std::to_string(abs_ms)});
+        }
+
+        send_integer(conn, ok ? 1 : 0);
+    }
+
+    // PEXPIREAT key abs_ms
+    //
+    // New this session (Phase 5): sets an absolute expiry timestamp
+    // (milliseconds since the Unix epoch, wall-clock). This is the form
+    // EXPIRE/SET-with-EX/PX get rewritten into before being written to the
+    // AOF (see cmd_set/cmd_expire above), so AOF replay can restore the
+    // real remaining TTL regardless of how much wall-clock time passed
+    // between the original write and replay. Also directly callable by a
+    // client like any other command -- real Redis exposes PEXPIREAT too.
+    //
+    // Internally converts the absolute timestamp to a relative
+    // seconds-from-now value, since every store's expire() only accepts a
+    // relative second count (not changed here -- out of scope for this
+    // task). The conversion floors (truncates toward zero) rather than
+    // rounds, so a key set to expire at a given instant will, after a
+    // ms-to-seconds conversion, expire at or slightly before that instant
+    // -- never after. A timestamp already in the past converts to
+    // seconds <= 0, which the stores already treat as an immediately
+    // (lazily, on next access) expired key -- same documented behavior as
+    // EXPIRE with a non-positive seconds value.
+    //
+    // Always logged verbatim by the generic post-handler path in
+    // execute_command() (self_logs_aof is NOT set for this command) --
+    // unlike EXPIRE, PEXPIREAT's own argument is already absolute-time-safe,
+    // so no rewrite is needed before logging it.
+    void cmd_pexpireat(ClientConnection &conn, const std::vector<std::string> &args)
+    {
+        if (args.size() != 3)
+        {
+            send_wrong_arity(conn, "pexpireat");
+            return;
+        }
+        long long abs_ms = 0;
+        if (!parse_strict_ll(args[2], abs_ms))
+        {
+            send_error(conn, "ERR value is not an integer or out of range");
+            return;
+        }
+
+        long long remaining_ms = abs_ms - wall_clock_now_ms();
+        long long seconds = remaining_ms > 0 ? (remaining_ms / 1000) : 0;
+
         const std::string &key = args[1];
         bool ok = false;
         switch (find_key_type(key))
@@ -453,20 +572,8 @@ namespace
 
     // --- Phase 4: hash command handlers ------------------------------------
 
-    // HSET key field value [field value ...]
-    // Real Redis (4.0+) accepts multiple field/value pairs per call and
-    // replies with the count of *new* fields added (overwrites of existing
-    // fields don't count). Supported here even though the plan's Phase 4
-    // line only lists "HSET" without specifying arity, because (a) it's a
-    // trivial extension of the single-field case -- the loop below just
-    // calls HashStore::hset once per pair -- and (b) the project's own
-    // stated goal is testability against real redis-cli, which will send
-    // multi-field HSET calls.
     void cmd_hset(ClientConnection &conn, const std::vector<std::string> &args)
     {
-        // args[0]=HSET, args[1]=key, then field/value pairs from args[2] on.
-        // Need at least one pair, and the trailing tokens must form complete
-        // pairs (even count).
         if (args.size() < 4 || (args.size() - 2) % 2 != 0)
         {
             send_wrong_arity(conn, "hset");
@@ -503,7 +610,6 @@ namespace
         }
     }
 
-    // HDEL key field [field ...]
     void cmd_hdel(ClientConnection &conn, const std::vector<std::string> &args)
     {
         if (args.size() < 3)
@@ -537,10 +643,6 @@ namespace
 
     // --- Phase 4: list command handlers ------------------------------------
 
-    // LPUSH key value [value ...]
-    // Multi-value push supported per real Redis (each value pushed in
-    // sequence, so the last value given ends up as the new head) --
-    // same trivial-extension rationale as multi-field HSET above.
     void cmd_lpush(ClientConnection &conn, const std::vector<std::string> &args)
     {
         if (args.size() < 3)
@@ -552,7 +654,6 @@ namespace
         send_integer(conn, g_list_store.lpush(args[1], values));
     }
 
-    // RPUSH key value [value ...]
     void cmd_rpush(ClientConnection &conn, const std::vector<std::string> &args)
     {
         if (args.size() < 3)
@@ -564,16 +665,6 @@ namespace
         send_integer(conn, g_list_store.rpush(args[1], values));
     }
 
-    // LPOP key [count]
-    // Decision (logged per project discipline, not silently assumed):
-    // no-count form replies with a bulk string (or null bulk if missing/
-    // empty); count form always replies with an array, using a *null*
-    // array specifically when the key doesn't exist (matches real Redis
-    // LPOP/RPOP's documented nil-on-missing-key behavior for both forms,
-    // as distinct from HGETALL's empty-array-on-missing-key convention --
-    // different commands, different documented reply shapes, not an
-    // inconsistency). A count of 0 on an existing key yields an empty
-    // array, list untouched. Negative count is a syntax/range error.
     void cmd_lpop(ClientConnection &conn, const std::vector<std::string> &args)
     {
         if (args.size() == 2)
@@ -619,7 +710,6 @@ namespace
         }
     }
 
-    // RPOP key [count] -- same decisions as LPOP, mirrored for the tail.
     void cmd_rpop(ClientConnection &conn, const std::vector<std::string> &args)
     {
         if (args.size() == 2)
@@ -665,11 +755,6 @@ namespace
         }
     }
 
-    // LRANGE key start stop
-    // Decision: Redis-style negative-index translation and clamping,
-    // delegated entirely to ListStore::lrange (see list_store.h/.cpp for
-    // the exact rule). Missing key -> empty array, not an error, matching
-    // real Redis.
     void cmd_lrange(ClientConnection &conn, const std::vector<std::string> &args)
     {
         if (args.size() != 4)
@@ -698,10 +783,6 @@ namespace
 
     // --- Phase 4: zset command handlers -------------------------------------
 
-    // ZADD key score member [score member ...]
-    // Decision: only the base form -- no NX/XX/GT/LT/CH flags (out of scope
-    // per the plan's one-line spec). Replies with the count of newly added
-    // members, matching real Redis's default (unflagged) ZADD.
     void cmd_zadd(ClientConnection &conn, const std::vector<std::string> &args)
     {
         if (args.size() < 4 || (args.size() - 2) % 2 != 0)
@@ -740,9 +821,6 @@ namespace
         send_bulk(conn, format_double(*score));
     }
 
-    // ZRANK key member -- 0-based ascending rank. Missing key or member ->
-    // null bulk (matches real Redis's nil reply for ZRANK on a nonexistent
-    // element), not an error.
     void cmd_zrank(ClientConnection &conn, const std::vector<std::string> &args)
     {
         if (args.size() != 3)
@@ -759,9 +837,6 @@ namespace
         send_integer(conn, *rank);
     }
 
-    // ZINCRBY key increment member -- creates key/member with score ==
-    // increment if either doesn't exist yet, matching real Redis. Always
-    // replies with the new score as a bulk string.
     void cmd_zincrby(ClientConnection &conn, const std::vector<std::string> &args)
     {
         if (args.size() != 4)
@@ -779,16 +854,6 @@ namespace
         send_bulk(conn, format_double(new_score));
     }
 
-    // ZRANGE key start stop [WITHSCORES]
-    // Decision, not specified by the plan's one-line ZRANGE spec: optional
-    // trailing WITHSCORES flag (matches real Redis), added because a sorted
-    // set with no way to read scores back via ZRANGE would be hard to
-    // verify against real redis-cli. Without WITHSCORES: plain member list
-    // in ascending-rank order (mirrors LRANGE). With WITHSCORES: interleaved
-    // member,score,member,score,... using format_double for each score.
-    // Index translation/clamping is delegated entirely to
-    // ZsetStore::zrange, same convention as LRANGE. Missing key -> empty
-    // array, not an error.
     void cmd_zrange(ClientConnection &conn, const std::vector<std::string> &args)
     {
         if (args.size() != 4 && args.size() != 5)
@@ -827,14 +892,6 @@ namespace
         send_array(conn, reply);
     }
 
-    // ZREM key member [member ...]
-    // Removes the given members from the sorted set. Replies with the
-    // count of members actually removed -- members not present are
-    // silently skipped, not an error, matching real Redis. Missing key ->
-    // 0, not an error. Mirrors HDEL's variadic-members arity shape
-    // (args[1]=key, args[2..]=members, at least one member required).
-    // Delegated entirely to ZsetStore::zrem, which also handles
-    // empty-key erasure as a direct consequence of removal existing.
     void cmd_zrem(ClientConnection &conn, const std::vector<std::string> &args)
     {
         if (args.size() < 3)
@@ -847,9 +904,6 @@ namespace
     }
 
     // TYPE key
-    // New command: reports which store currently holds the key, as a
-    // simple string (matches real Redis's TYPE reply format -- +string,
-    // +hash, +list, +zset, +none -- not a bulk string). Read-only.
     void cmd_type(ClientConnection &conn, const std::vector<std::string> &args)
     {
         if (args.size() != 2)
@@ -882,11 +936,12 @@ namespace
         static const std::unordered_map<std::string, CommandSpec> table = {
             {"PING", {cmd_ping, false}},
             {"ECHO", {cmd_echo, false}},
-            {"SET", {cmd_set, true}},
+            {"SET", {cmd_set, true, true}},
             {"GET", {cmd_get, false}},
             {"DEL", {cmd_del, true}},
             {"EXISTS", {cmd_exists, false}},
-            {"EXPIRE", {cmd_expire, true}},
+            {"EXPIRE", {cmd_expire, true, true}},
+            {"PEXPIREAT", {cmd_pexpireat, true}},
             {"TTL", {cmd_ttl, false}},
             {"TYPE", {cmd_type, false}},
             {"INCR", {cmd_incr, true}},
@@ -937,7 +992,10 @@ void execute_command(ClientConnection &conn, const std::vector<std::string> &arg
 
     if (it->second.is_write)
     {
-        aof_log_if_enabled(args);
+        if (!it->second.self_logs_aof)
+        {
+            aof_log(args);
+        }
         propagate_to_followers(args);
     }
 }

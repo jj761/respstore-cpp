@@ -1,4 +1,5 @@
 #include "server.h"
+#include "aof.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,9 @@ int main(int argc, char **argv)
             return 1;
         }
     }
+
+    aof_init();
+    aof_replay();
 
     Server server(port);
     return server.run();

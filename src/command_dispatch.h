@@ -16,6 +16,7 @@ struct CommandSpec
 {
     CommandHandler handler;
     bool is_write;
+    bool self_logs_aof = false;
 };
 
 // Looks up args[0] (case-insensitively) and invokes the matching handler,

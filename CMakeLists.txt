@@ -8,6 +8,7 @@ add_library(respstore_core
     src/resp_parser.cpp
     src/server.cpp
     src/command_dispatch.cpp
+    src/aof.cpp
     src/datastore/string_store.cpp
     src/datastore/hash_store.cpp
     src/datastore/list_store.cpp
