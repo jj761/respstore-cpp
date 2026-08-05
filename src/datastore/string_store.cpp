@@ -135,3 +135,22 @@ size_t StringStore::strlen_of(const std::string &key)
     ValueEntry *entry = find_valid(key);
     return entry == nullptr ? 0 : entry->value.size();
 }
+
+void StringStore::for_each(const std::function<void(const std::string &, const ValueEntry &)> &callback) const
+{
+    auto now = std::chrono::steady_clock::now();
+    for (const auto &kv : store_)
+    {
+        if (kv.second.expires_at.has_value() && now >= *kv.second.expires_at)
+        {
+            continue;
+        }
+        callback(kv.first, kv.second);
+    }
+}
+
+void StringStore::load_raw(const std::string &key, const std::string &value,
+                           std::optional<std::chrono::steady_clock::time_point> expires_at)
+{
+    store_[key] = ValueEntry{value, expires_at};
+}

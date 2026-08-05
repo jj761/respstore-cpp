@@ -6,12 +6,20 @@
 #include <optional>
 #include <utility>
 #include <chrono>
+#include <functional>
 
 #include "../skiplist.h"
 
 class ZsetStore
 {
 public:
+    struct ZsetEntry
+    {
+        std::unordered_map<std::string, double> scores; // O(1) ZSCORE/existence lookup
+        SkipList sl;                                    // ordered view for ZRANGE/ZRANK
+        std::optional<std::chrono::steady_clock::time_point> expires_at;
+    };
+
     // Adds/updates members. Returns count of *newly added* members only
     // (re-scores of existing members update the score but are not counted,
     // matching real Redis's default, unflagged ZADD reply).
@@ -56,14 +64,13 @@ public:
     // convention).
     long long ttl(const std::string &key);
 
-private:
-    struct ZsetEntry
-    {
-        std::unordered_map<std::string, double> scores; // O(1) ZSCORE/existence lookup
-        SkipList sl;                                    // ordered view for ZRANGE/ZRANK
-        std::optional<std::chrono::steady_clock::time_point> expires_at;
-    };
+    void for_each(const std::function<void(const std::string &key, const ZsetEntry &entry)> &callback) const;
 
+    void load_raw(const std::string &key,
+                  const std::vector<std::pair<double, std::string>> &pairs,
+                  std::optional<std::chrono::steady_clock::time_point> expires_at);
+
+private:
     std::unordered_map<std::string, ZsetEntry> store_;
 
     ZsetEntry *find_valid(const std::string &key);

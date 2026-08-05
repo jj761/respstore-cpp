@@ -3,6 +3,7 @@
 #include <unordered_map>
 #include <optional>
 #include <chrono>
+#include <functional>
 
 // ---------------------------------------------------------------------------
 // ValueEntry / StringStore
@@ -65,6 +66,11 @@ public:
 
     // 0 if the key does not exist.
     size_t strlen_of(const std::string &key);
+
+    void for_each(const std::function<void(const std::string &key, const ValueEntry &entry)> &callback) const;
+
+    void load_raw(const std::string &key, const std::string &value,
+                  std::optional<std::chrono::steady_clock::time_point> expires_at);
 
 private:
     std::unordered_map<std::string, ValueEntry> store_;

@@ -157,3 +157,25 @@ long long HashStore::ttl(const std::string &key)
     }
     return secs.count();
 }
+
+void HashStore::for_each(const std::function<void(const std::string &, const HashEntry &)> &callback) const
+{
+    auto now = std::chrono::steady_clock::now();
+    for (const auto &kv : store_)
+    {
+        if (kv.second.expires_at.has_value() && now >= *kv.second.expires_at)
+        {
+            continue;
+        }
+        callback(kv.first, kv.second);
+    }
+}
+
+void HashStore::load_raw(const std::string &key,
+                         const std::unordered_map<std::string, std::string> &fields_map,
+                         std::optional<std::chrono::steady_clock::time_point> expires_at)
+{
+    HashEntry &entry = store_[key];
+    entry.fields = fields_map;
+    entry.expires_at = expires_at;
+}

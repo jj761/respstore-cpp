@@ -4,6 +4,7 @@
 #include <vector>
 #include <optional>
 #include <chrono>
+#include <functional>
 
 struct HashEntry
 {
@@ -24,6 +25,12 @@ public:
     bool del(const std::string &key);
     bool expire(const std::string &key, long long seconds);
     long long ttl(const std::string &key);
+
+    void for_each(const std::function<void(const std::string &key, const HashEntry &entry)> &callback) const;
+
+    void load_raw(const std::string &key,
+                  const std::unordered_map<std::string, std::string> &fields_map,
+                  std::optional<std::chrono::steady_clock::time_point> expires_at);
 
 private:
     std::unordered_map<std::string, HashEntry> store_;

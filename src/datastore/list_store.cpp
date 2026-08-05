@@ -228,3 +228,24 @@ long long ListStore::ttl(const std::string &key)
     }
     return secs.count();
 }
+
+void ListStore::for_each(const std::function<void(const std::string &, const ListEntry &)> &callback) const
+{
+    auto now = std::chrono::steady_clock::now();
+    for (const auto &kv : store_)
+    {
+        if (kv.second.expires_at.has_value() && now >= *kv.second.expires_at)
+        {
+            continue;
+        }
+        callback(kv.first, kv.second);
+    }
+}
+
+void ListStore::load_raw(const std::string &key, const std::deque<std::string> &items_deque,
+                         std::optional<std::chrono::steady_clock::time_point> expires_at)
+{
+    ListEntry &entry = store_[key];
+    entry.items = items_deque;
+    entry.expires_at = expires_at;
+}

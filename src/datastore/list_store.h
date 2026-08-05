@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <vector>
 #include <chrono>
+#include <functional>
 
 // ListStore: backs LPUSH/RPUSH/LPOP/RPOP/LRANGE/LLEN.
 // One ListEntry (deque + optional TTL) per key, stored in an unordered_map.
@@ -86,6 +87,11 @@ public:
     // -2 if key doesn't exist. -1 if key exists with no TTL set. Otherwise
     // seconds remaining (minimum 1, per HashStore's truncation convention).
     long long ttl(const std::string &key);
+
+    void for_each(const std::function<void(const std::string &key, const ListEntry &entry)> &callback) const;
+
+    void load_raw(const std::string &key, const std::deque<std::string> &items_deque,
+                  std::optional<std::chrono::steady_clock::time_point> expires_at);
 
 private:
     std::unordered_map<std::string, ListEntry> store_;

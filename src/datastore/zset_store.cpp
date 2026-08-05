@@ -231,3 +231,38 @@ long long ZsetStore::ttl(const std::string &key)
     }
     return secs.count();
 }
+
+void ZsetStore::for_each(const std::function<void(const std::string &, const ZsetEntry &)> &callback) const
+{
+    // Skip expired-but-not-yet-lazily-evicted entries, consistent with the
+    // const find_valid() overload's treatment of expiry (it can't erase, but
+    // it also never surfaces such an entry to a caller). This keeps for_each
+    // (and therefore RDB save) from being the one path in this class where
+    // an already-expired key is still observable. Note: this makes for_each
+    // iterate *live* entries, not literally every entry in store_ -- the
+    // yielded count can be less than store_.size().
+    auto now = std::chrono::steady_clock::now();
+    for (const auto &kv : store_)
+    {
+        if (kv.second.expires_at.has_value() && now >= *kv.second.expires_at)
+        {
+            continue;
+        }
+        callback(kv.first, kv.second);
+    }
+}
+
+void ZsetStore::load_raw(const std::string &key,
+                         const std::vector<std::pair<double, std::string>> &pairs,
+                         std::optional<std::chrono::steady_clock::time_point> expires_at)
+{
+    ZsetEntry &entry = store_[key];
+    for (const auto &pr : pairs)
+    {
+        double score = pr.first;
+        const std::string &member = pr.second;
+        entry.scores[member] = score;
+        entry.sl.insert(score, member);
+    }
+    entry.expires_at = expires_at;
+}
