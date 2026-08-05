@@ -9,6 +9,7 @@ add_library(respstore_core
     src/server.cpp
     src/command_dispatch.cpp
     src/aof.cpp
+    src/rdb.cpp
     src/datastore/string_store.cpp
     src/datastore/hash_store.cpp
     src/datastore/list_store.cpp

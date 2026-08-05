@@ -4,6 +4,8 @@
 #include "datastore/list_store.h"
 #include "datastore/zset_store.h"
 #include "aof.h"
+#include "rdb.h"
+#include "server.h"
 
 #include <algorithm>
 #include <cctype>
@@ -13,15 +15,42 @@
 #include <iomanip>
 #include <optional>
 #include <sstream>
+#include <sys/types.h>
+#include <unistd.h>
 #include <unordered_map>
+
+// ---------------------------------------------------------------------------
+// The four datastore instances. Formerly anonymous-namespace statics local
+// to this file; moved to file scope (external linkage, matching the extern
+// declarations in command_dispatch.h) so rdb.cpp can walk them via
+// for_each()/load_raw() for RDB save/load, without duplicating dispatch
+// logic. Same rationale and pattern as the Server* global in server.h.
+// ---------------------------------------------------------------------------
+StringStore g_string_store;
+HashStore g_hash_store;
+ListStore g_list_store;
+ZsetStore g_zset_store;
+
+// Current wall-clock time in milliseconds since the Unix epoch, used for
+// computing PEXPIREAT's absolute timestamp (AOF) and, now, RDB's TTL
+// representation. Deliberately system_clock, not steady_clock --
+// steady_clock has no defined relationship to wall-clock time (see
+// string_store.h's own comment on this), so it cannot produce a timestamp
+// that means anything on a fresh process after a restart. This is a
+// genuinely separate clock reading from the steady_clock-based expires_at
+// each store computes for its own live in-memory TTL tracking; the two are
+// not expected to agree bit-for-bit, only to represent the same real-world
+// instant. Formerly anonymous-namespace-local; moved to file scope
+// (external linkage, matching command_dispatch.h) so rdb.cpp can reuse it.
+long long wall_clock_now_ms()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
 
 namespace
 {
-
-    StringStore g_string_store;
-    HashStore g_hash_store;
-    ListStore g_list_store;
-    ZsetStore g_zset_store;
 
     // Cross-type keyspace lookup for DEL/EXISTS/EXPIRE/TTL/TYPE/PEXPIREAT.
     //
@@ -116,23 +145,6 @@ namespace
         std::ostringstream oss;
         oss << std::setprecision(17) << d;
         return oss.str();
-    }
-
-    // New (Phase 5 AOF): current wall-clock time in milliseconds since the
-    // Unix epoch, used only for computing PEXPIREAT's absolute timestamp.
-    // Deliberately system_clock, not steady_clock -- steady_clock has no
-    // defined relationship to wall-clock time (see string_store.h's own
-    // comment on this), so it cannot produce a timestamp that means
-    // anything on a fresh process after a restart. This is a genuinely
-    // separate clock reading from the steady_clock-based expires_at each
-    // store computes for its own live in-memory TTL tracking; the two are
-    // not expected to agree bit-for-bit, only to represent the same
-    // real-world instant.
-    long long wall_clock_now_ms()
-    {
-        return std::chrono::duration_cast<std::chrono::milliseconds>(
-                   std::chrono::system_clock::now().time_since_epoch())
-            .count();
     }
 
     void propagate_to_followers(const std::vector<std::string> &args) { (void)args; }
@@ -931,6 +943,73 @@ namespace
         }
     }
 
+    // SAVE -- synchronous snapshot. Blocks the event loop until the entire
+    // dataset is written to disk; real Redis's SAVE has the same blocking
+    // characteristic (BGSAVE exists precisely to avoid it). Truncates the
+    // AOF afterward since the fresh snapshot now supersedes every write
+    // the AOF had recorded -- an AOF replay on top of a freshly-saved RDB
+    // would otherwise redundantly replay writes already captured in the
+    // snapshot.
+    void cmd_save(ClientConnection &conn, const std::vector<std::string> &args)
+    {
+        if (args.size() != 1)
+        {
+            send_wrong_arity(conn, "save");
+            return;
+        }
+        rdb_save();
+        aof_truncate();
+        send_simple(conn, "OK");
+    }
+
+    // BGSAVE -- forks a child process to do the actual save, so the
+    // parent's event loop is never blocked. The child calls the exact
+    // same rdb_save() used by SAVE (no separate "child" save path), then
+    // the exact same aof_truncate(), then exits immediately via _exit() --
+    // not return/exit(), to skip C++ static destructors and atexit
+    // handlers registered by the parent process, which the child
+    // inherited via fork() but which are not safe or meaningful to run
+    // twice (see Server::close_fds_for_fork_child()'s own rationale for
+    // why the child must not behave like a second copy of the live
+    // server). The parent immediately replies "Background saving started"
+    // without waiting -- real completion is polled for later via
+    // Server::handle_timer_tick()'s waitpid(WNOHANG) check, not observed
+    // here.
+    void cmd_bgsave(ClientConnection &conn, const std::vector<std::string> &args)
+    {
+        if (args.size() != 1)
+        {
+            send_wrong_arity(conn, "bgsave");
+            return;
+        }
+
+        pid_t pid = fork();
+        if (pid < 0)
+        {
+            send_error(conn, "ERR fork failed, cannot background save");
+            return;
+        }
+
+        if (pid == 0)
+        {
+            // Child.
+            if (g_server != nullptr)
+            {
+                g_server->close_fds_for_fork_child();
+            }
+            rdb_save();
+            aof_truncate();
+            _exit(0);
+        }
+
+        // Parent.
+        if (g_server != nullptr)
+        {
+            g_server->set_bgsave_child_pid(pid);
+        }
+        send_simple(conn, "Background saving started");
+    }
+
     const std::unordered_map<std::string, CommandSpec> &command_table()
     {
         static const std::unordered_map<std::string, CommandSpec> table = {
@@ -944,6 +1023,8 @@ namespace
             {"PEXPIREAT", {cmd_pexpireat, true}},
             {"TTL", {cmd_ttl, false}},
             {"TYPE", {cmd_type, false}},
+            {"SAVE", {cmd_save, false}},
+            {"BGSAVE", {cmd_bgsave, false}},
             {"INCR", {cmd_incr, true}},
             {"DECR", {cmd_decr, true}},
             {"APPEND", {cmd_append, true}},

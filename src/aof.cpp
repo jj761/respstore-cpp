@@ -112,3 +112,19 @@ void aof_replay()
     std::fclose(f);
     g_replaying = false;
 }
+
+void aof_truncate()
+{
+    if (g_aof_fd < 0)
+    {
+        // Mirrors aof_log()'s treatment of "not initialized" -- see that
+        // function's comment for the full rationale (unit tests never
+        // call aof_init(), so this must stay a no-op for them too).
+        return;
+    }
+    if (ftruncate(g_aof_fd, 0) != 0)
+    {
+        std::fprintf(stderr, "FATAL: ftruncate failed on AOF file\n");
+        std::exit(1);
+    }
+}

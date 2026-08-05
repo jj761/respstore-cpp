@@ -10,7 +10,14 @@
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/timerfd.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+// Definition for the extern declared in server.h. Set once in main.cpp
+// immediately after the real Server is constructed. nullptr until then --
+// nothing dereferences it before that point (no command handler that uses
+// it can run before the server starts accepting connections).
+Server *g_server = nullptr;
 
 namespace
 {
@@ -317,6 +324,21 @@ void Server::handle_timer_tick()
     }
     timer_tick_count_ += static_cast<long>(expirations);
     active_expire_cycle();
+
+    // New (Phase 5, RDB): poll for a still-running BGSAVE child's
+    // completion. Non-blocking (WNOHANG) -- this runs on every timer tick
+    // (every 100ms), so it must never block the event loop waiting on the
+    // child. bgsave_child_pid_ == -1 means no BGSAVE is in flight, the
+    // common case, so this is a cheap no-op check most ticks.
+    if (bgsave_child_pid_ > 0)
+    {
+        int status = 0;
+        pid_t result = waitpid(bgsave_child_pid_, &status, WNOHANG);
+        if (result == bgsave_child_pid_)
+        {
+            bgsave_child_pid_ = -1;
+        }
+    }
 }
 
 void Server::active_expire_cycle()
@@ -331,4 +353,30 @@ void Server::close_client(int fd)
     epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
     close(fd);
     clients_.erase(fd);
+}
+
+void Server::close_fds_for_fork_child()
+{
+    // Called immediately after fork(), in the BGSAVE child only. The child
+    // inherited all of these fds (fork() duplicates the parent's fd table)
+    // but does no networking of its own -- it just writes the RDB file and
+    // exits. Holding these open would be at best a leak until child exit,
+    // at worst actively wrong if the child's own file writes ever
+    // coincided with fd-number reuse for something it shouldn't touch.
+    if (epoll_fd_ >= 0)
+    {
+        close(epoll_fd_);
+    }
+    if (timer_fd_ >= 0)
+    {
+        close(timer_fd_);
+    }
+    if (listen_fd_ >= 0)
+    {
+        close(listen_fd_);
+    }
+    for (auto &kv : clients_)
+    {
+        close(kv.first);
+    }
 }

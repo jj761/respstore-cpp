@@ -1,5 +1,6 @@
 #include "server.h"
 #include "aof.h"
+#include "rdb.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -18,8 +19,12 @@ int main(int argc, char **argv)
     }
 
     aof_init();
-    aof_replay();
 
     Server server(port);
+    g_server = &server;
+
+    rdb_load();
+    aof_replay();
+
     return server.run();
 }

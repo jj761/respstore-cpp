@@ -54,3 +54,15 @@ void aof_log(const std::vector<std::string> &args);
 // deliberately not silently skipped, since that could hide real
 // corruption.
 void aof_replay();
+
+// Truncates the AOF file to zero length, in place, via the same fd
+// aof_log() writes through (no separate open()). Called after a
+// successful rdb_save() -- SAVE and BGSAVE's child both call this right
+// after rdb_save() returns, since the fresh snapshot now supersedes every
+// write the AOF had recorded; replaying a stale AOF on top of that
+// snapshot at next startup would be redundant at best. Silent no-op if
+// aof_init() was never called, mirroring aof_log()'s existing
+// "not initialized = disabled" convention -- so this stays safe to call
+// from anywhere rdb_save() is called, including future test code that
+// doesn't call aof_init().
+void aof_truncate();
