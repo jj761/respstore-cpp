@@ -2,6 +2,7 @@
 #include "aof.h"
 #include "command_dispatch.h"
 #include "persistence.h"
+#include "replication.h"
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -247,6 +248,7 @@ void Server::event_loop(long max_ticks)
                 handle_client_event(fd, events[i].events);
             }
         }
+        after_events();
     }
 }
 
@@ -305,13 +307,39 @@ void Server::handle_client_event(int fd, uint32_t events)
     if (it == clients_.end())
         return; // stale event for a client closed earlier in this batch
     ClientConnection &conn = it->second;
+    if (conn.pending_close)
+        return;
 
-    if (events & EPOLLERR)
+    if (replication_link_in_handshake(conn))
+    {
+        // Follower side, before the snapshot is loaded: the bytes from the
+        // master are handshake replies and snapshot data, not commands.
+        if (!replication_link_connecting(conn) && (events & (EPOLLIN | EPOLLHUP | EPOLLRDHUP)))
+        {
+            if (!read_input(conn))
+                return;
+        }
+        if (!replication_handshake_step(conn, events))
+        {
+            close_client(fd);
+            return;
+        }
+        if (replication_link_connecting(conn))
+            return; // still waiting for connect(); keep EPOLLOUT registered
+        if (replication_link_in_handshake(conn))
+        {
+            if (flush_output(conn))
+                update_interest(conn);
+            return;
+        }
+        // Snapshot loaded: whatever followed it is the command stream.
+    }
+    else if (events & EPOLLERR)
     {
         close_client(fd);
         return;
     }
-    if (events & (EPOLLIN | EPOLLHUP | EPOLLRDHUP))
+    else if (events & (EPOLLIN | EPOLLHUP | EPOLLRDHUP))
     {
         if (!read_input(conn))
             return;
@@ -361,6 +389,7 @@ bool Server::process_commands(ClientConnection &conn)
         if (conn.pending_output() >= kOutputSoftLimit)
             return true; // backpressure: resume once output drains
 
+        size_t input_before = conn.read_buffer.size();
         ParseOutcome outcome = try_parse_one_command(conn);
         if (outcome.result == ParseResult::Incomplete)
             return false;
@@ -372,6 +401,17 @@ bool Server::process_commands(ClientConnection &conn)
             conn.close_after_flush = true;
             conn.read_buffer.clear();
             return false;
+        }
+        if (conn.is_master_link)
+        {
+            // Commands from our master: execute, discard the reply, and
+            // count the bytes for the replication offset.
+            size_t reply_mark = conn.write_buffer.size();
+            execute_command(conn, outcome.command);
+            conn.write_buffer.resize(reply_mark);
+            bool was_ping = outcome.command.size() == 1 && (outcome.command[0] == "PING" || outcome.command[0] == "ping");
+            replication_note_applied(conn, input_before - conn.read_buffer.size(), was_ping);
+            continue;
         }
         execute_command(conn, outcome.command);
     }
@@ -478,6 +518,9 @@ void Server::handle_timer_tick()
     // appendfsync everysec: once per second (every 10 ticks of 100ms).
     if (timer_tick_count_ % 10 == 0)
         aof_periodic_fsync();
+
+    // Reconnects, heartbeats and acks.
+    replication_cron();
 }
 
 void Server::active_expire_cycle()
@@ -489,9 +532,72 @@ void Server::active_expire_cycle()
 
 void Server::close_client(int fd)
 {
+    replication_on_close(fd);
     epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
     close(fd);
     clients_.erase(fd);
+}
+
+ClientConnection *Server::find_client(int fd)
+{
+    auto it = clients_.find(fd);
+    return it == clients_.end() ? nullptr : &it->second;
+}
+
+void Server::mark_dirty(int fd)
+{
+    dirty_.push_back(fd);
+}
+
+void Server::close_later(int fd)
+{
+    if (ClientConnection *c = find_client(fd))
+    {
+        c->pending_close = true;
+        to_close_.push_back(fd);
+    }
+}
+
+bool Server::add_connection(int fd, bool master_link)
+{
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    ClientConnection conn;
+    conn.fd = fd;
+    conn.is_master_link = master_link;
+    // EPOLLOUT reports completion of the non-blocking connect().
+    conn.epoll_events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
+    epoll_event ev{};
+    ev.events = conn.epoll_events;
+    ev.data.fd = fd;
+    if (epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &ev) < 0)
+        return false;
+    clients_[fd] = std::move(conn);
+    return true;
+}
+
+void Server::after_events()
+{
+    for (int fd : to_close_)
+        if (find_client(fd) != nullptr)
+            close_client(fd);
+    to_close_.clear();
+
+    for (int fd : dirty_)
+    {
+        ClientConnection *c = find_client(fd);
+        if (c == nullptr || c->pending_close)
+            continue;
+        if (replication_replica_over_limit(*c))
+        {
+            std::fprintf(stderr, "dropping replica fd=%d: output buffer over the replica limit\n", fd);
+            close_client(fd);
+            continue;
+        }
+        if (flush_output(*c))
+            update_interest(*c);
+    }
+    dirty_.clear();
 }
 
 void Server::close_fds_for_fork_child()

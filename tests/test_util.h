@@ -436,6 +436,11 @@ namespace test_util
             return true;
         }
 
+        // Reads one CRLF-terminated line (without the CRLF). Used by tests
+        // that speak the replication handshake, whose snapshot payload is
+        // not a normal RESP reply.
+        bool read_text_line(std::string &line) { return read_line(line); }
+
     private:
         bool fill()
         {

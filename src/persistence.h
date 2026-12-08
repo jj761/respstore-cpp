@@ -45,6 +45,11 @@ bool persistence_bgsave_in_progress();
 // Called on graceful shutdown: stops any BGSAVE child and closes the AOF.
 void persistence_shutdown();
 
+// Kills a running BGSAVE child and discards its result (AOF segments are
+// kept). Used by a replica before it replaces its dataset with a snapshot
+// from its master: the child's snapshot would describe the old dataset.
+void persistence_abort_bgsave();
+
 struct PersistenceInfo
 {
     bool bgsave_in_progress = false;

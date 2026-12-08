@@ -23,7 +23,10 @@
 // to commands it already sent are still delivered before closing.
 //
 // is_master_link / is_replica_connection: replication roles of this
-// connection (see replication.h once WP5 lands).
+// connection (see replication.h). replica_allowance is the size of the
+// snapshot queued for a new replica, which may sit in the output buffer on
+// top of the normal replica limit. pending_close marks a connection that
+// will be closed at the end of the current event-loop pass.
 // ---------------------------------------------------------------------------
 struct ClientConnection
 {
@@ -37,6 +40,8 @@ struct ClientConnection
     bool close_after_flush = false;
     bool is_replica_connection = false;
     bool is_master_link = false;
+    bool pending_close = false;
+    size_t replica_allowance = 0;
 
     size_t pending_output() const { return write_buffer.size() - write_offset; }
 };

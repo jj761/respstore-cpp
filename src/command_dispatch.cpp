@@ -1,6 +1,7 @@
 #include "command_dispatch.h"
 #include "aof.h"
 #include "persistence.h"
+#include "replication.h"
 #include "rdb.h"
 #include "server.h"
 #include "util/strconv.h"
@@ -1072,7 +1073,60 @@ namespace
             out += std::string("aof_fsync:") + policy + "\r\n";
             out += "\r\n";
         }
+        if (wanted("replication"))
+            out += replication_info_section();
         send_bulk(conn, out);
+    }
+
+    // --- Replication ----------------------------------------------------------
+
+    // REPLICAOF host port | REPLICAOF NO ONE (SLAVEOF is the old name).
+    void cmd_replicaof(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
+    {
+        if (args.size() != 3)
+        {
+            send_wrong_arity(conn, to_lower(args[0]));
+            return;
+        }
+        if (to_lower(args[1]) == "no" && to_lower(args[2]) == "one")
+        {
+            replication_promote();
+            send_simple(conn, "OK");
+            return;
+        }
+        if (conn.is_master_link)
+        {
+            send_error(conn, "ERR command not allowed on the master link");
+            return;
+        }
+        long long port = 0;
+        if (!parse_strict_ll(args[2], port) || port <= 0 || port > 65535)
+        {
+            send_error(conn, "ERR Invalid master port");
+            return;
+        }
+        replication_set_master(args[1], static_cast<int>(port));
+        send_simple(conn, "OK");
+    }
+
+    void cmd_psync(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
+    {
+        replication_handle_psync(conn, args);
+    }
+
+    void cmd_replconf(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
+    {
+        replication_handle_replconf(conn, args);
+    }
+
+    void cmd_role(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
+    {
+        if (args.size() != 1)
+        {
+            send_wrong_arity(conn, "role");
+            return;
+        }
+        replication_role_reply(conn);
     }
 
     const std::unordered_map<std::string, CommandSpec> &command_table()
@@ -1096,6 +1150,11 @@ namespace
             {"BGSAVE", {cmd_bgsave, false}},
             {"LASTSAVE", {cmd_lastsave, false}},
             {"INFO", {cmd_info, false}},
+            {"REPLICAOF", {cmd_replicaof, false}},
+            {"SLAVEOF", {cmd_replicaof, false}},
+            {"PSYNC", {cmd_psync, false}},
+            {"REPLCONF", {cmd_replconf, false}},
+            {"ROLE", {cmd_role, false}},
             {"INCR", {cmd_incr, true}},
             {"DECR", {cmd_decr, true}},
             {"APPEND", {cmd_append, true}},
@@ -1144,6 +1203,7 @@ void record_write(const std::vector<std::string> &argv)
         return; // replaying our own log: already durable, nothing to count
     aof_log(argv);
     persistence_note_write();
+    replication_feed(argv);
     if (g_write_observer)
         g_write_observer(argv);
 }
@@ -1171,6 +1231,14 @@ void execute_command(ClientConnection &conn, const std::vector<std::string> &arg
     if (it == table.end())
     {
         send_error(conn, "ERR unknown command '" + args[0] + "'");
+        return;
+    }
+
+    // A follower takes writes only from its master (and from its own AOF
+    // replay at startup); everyone else may read.
+    if (it->second.is_write && replication_is_follower() && !conn.is_master_link && !aof_is_replaying())
+    {
+        send_error(conn, "READONLY You can't write against a read only replica.");
         return;
     }
 

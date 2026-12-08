@@ -1,6 +1,7 @@
 #include "server.h"
 #include "aof.h"
 #include "persistence.h"
+#include "replication.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -20,7 +21,8 @@ namespace
                      "                               snapshot (default: the current directory)\n"
                      "  --appendfsync always|everysec|no   AOF fsync policy (default always)\n"
                      "  --aof-load-truncated yes|no  discard a torn final AOF record at startup\n"
-                     "                               instead of refusing to start (default yes)\n",
+                     "                               instead of refusing to start (default yes)\n"
+                     "  --replicaof HOST PORT        start as a read-only replica of HOST:PORT\n",
                      prog);
     }
 
@@ -43,6 +45,8 @@ int main(int argc, char **argv)
 
     int port = 6380;
     std::string dir;
+    std::string master_host;
+    int master_port = 0;
 
     // Tiny hand-written parser: a bare first argument is still accepted as
     // the port (the original interface), plus --flag value pairs.
@@ -101,6 +105,17 @@ int main(int argc, char **argv)
             }
             continue;
         }
+        if (arg == "--replicaof")
+        {
+            if (i + 2 >= argc || !parse_port(argv[i + 2], master_port))
+            {
+                std::fprintf(stderr, "usage: --replicaof HOST PORT\n");
+                return 1;
+            }
+            master_host = argv[i + 1];
+            i += 2;
+            continue;
+        }
         if (i == 1 && arg[0] != '-')
         {
             if (!parse_port(argv[i], port))
@@ -136,6 +151,12 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "FATAL: %s\n", err.c_str());
         return 1;
     }
+
+    // A replica first loads its own data (so it can serve reads right away),
+    // then the timer connects it to its master for a full sync.
+    replication_init();
+    if (!master_host.empty())
+        replication_set_master(master_host, master_port);
 
     int rc = server.run();
     persistence_shutdown();

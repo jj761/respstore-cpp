@@ -58,6 +58,10 @@ std::string rdb_serialize(uint64_t covered_seq);
 // Loads respstore.rdb if present.
 RdbLoadResult rdb_load();
 
+// Checks the magic and the CRC of an in-memory image without loading it, so
+// a replica can reject a damaged transfer before clearing its dataset.
+bool rdb_check_image(const std::string &image, std::string &err);
+
 // Loads a snapshot image held in memory (from a replication master).
 RdbLoadResult rdb_load_from_memory(const std::string &image);
 

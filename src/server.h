@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <sys/types.h>
 #include <unordered_map>
+#include <vector>
 
 // Server: owns the epoll event loop, the listening socket, one timerfd for
 // periodic tasks (active expiry, BGSAVE child polling, replication
@@ -48,6 +49,20 @@ public:
 
     size_t client_count() const { return clients_.size(); }
 
+    // --- Used by replication.cpp ---------------------------------------------
+    // Looks up a connection by fd (nullptr if gone).
+    ClientConnection *find_client(int fd);
+    // Its output buffer grew outside its own event (a replica receiving the
+    // write stream, the master link receiving an ACK): flush it at the end
+    // of this event-loop pass.
+    void mark_dirty(int fd);
+    // Closes the connection at the end of this pass. Used when the code that
+    // decides to close may be running inside another connection's handler.
+    void close_later(int fd);
+    // Registers an outgoing, already non-blocking socket (the follower's link
+    // to its master) in the client table.
+    bool add_connection(int fd, bool master_link);
+
     // Output-buffer limits (WP1). Past the soft limit the server stops
     // executing further commands from that client until its pending output
     // drains (backpressure: a client that pipelines faster than it reads
@@ -73,6 +88,7 @@ private:
     void handle_timer_tick();
     void active_expire_cycle();
     void close_client(int fd);
+    void after_events(); // deferred closes and dirty flushes
 
     // Per-client I/O steps. Each returns false if the client was closed
     // (the ClientConnection reference is then dangling and must not be used).
@@ -89,6 +105,8 @@ private:
     long timer_tick_count_ = 0;
 
     std::unordered_map<int, ClientConnection> clients_;
+    std::vector<int> dirty_;
+    std::vector<int> to_close_;
 };
 
 // Ignores SIGPIPE (a write to a reset peer must return EPIPE, not kill the

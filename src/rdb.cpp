@@ -485,22 +485,30 @@ RdbLoadResult rdb_load()
     return res;
 }
 
-RdbLoadResult rdb_load_from_memory(const std::string &image)
+bool rdb_check_image(const std::string &image, std::string &err)
 {
-    RdbLoadResult res;
-    res.present = true;
     if (image.size() < sizeof(kMagicV2) + 8 + 1 + 4 || std::memcmp(image.data(), kMagicV2, 8) != 0)
     {
-        res.ok = false;
-        res.error = "snapshot image is too short or not version 2";
-        return res;
+        err = "snapshot image is too short or not version 2";
+        return false;
     }
     uint32_t stored = 0;
     std::memcpy(&stored, image.data() + image.size() - 4, 4);
     if (crc32_update(0, image.data(), image.size() - 4) != stored)
     {
+        err = "snapshot image checksum mismatch";
+        return false;
+    }
+    return true;
+}
+
+RdbLoadResult rdb_load_from_memory(const std::string &image)
+{
+    RdbLoadResult res;
+    res.present = true;
+    if (!rdb_check_image(image, res.error))
+    {
         res.ok = false;
-        res.error = "snapshot image checksum mismatch";
         return res;
     }
     RdbReader r(image, image.size() - 4); // stop before the CRC

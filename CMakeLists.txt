@@ -27,6 +27,7 @@ add_library(respstore_core
     src/aof.cpp
     src/rdb.cpp
     src/persistence.cpp
+    src/replication.cpp
     src/datastore/string_store.cpp
     src/datastore/hash_store.cpp
     src/datastore/list_store.cpp
@@ -61,6 +62,7 @@ respstore_unit_test(list_store_ttl)
 respstore_unit_test(zset_store_ttl)
 respstore_unit_test(correctness)
 respstore_unit_test(keyspace)
+respstore_unit_test(rdb_image)
 
 # Integration tests: start the real respstore binary as a child process and
 # talk to it over TCP (see tests/test_util.h ServerProcess/RespClient).
@@ -78,3 +80,4 @@ respstore_integration_test(integration_network)
 respstore_integration_test(integration_persistence)
 respstore_integration_test(crash_recovery)
 respstore_integration_test(integration_aof_records)
+respstore_integration_test(integration_replication)

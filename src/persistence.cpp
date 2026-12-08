@@ -184,7 +184,7 @@ void persistence_poll_child()
     }
 }
 
-void persistence_shutdown()
+void persistence_abort_bgsave()
 {
     if (g_child_pid > 0)
     {
@@ -193,6 +193,11 @@ void persistence_shutdown()
         std::remove((std::string(kRdbPath) + ".tmp." + std::to_string(g_child_pid)).c_str());
         g_child_pid = -1;
     }
+}
+
+void persistence_shutdown()
+{
+    persistence_abort_bgsave();
     aof_close();
 }
 
