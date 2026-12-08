@@ -1,7 +1,7 @@
 #pragma once
+#include <functional>
 #include <string>
 #include <vector>
-#include <functional>
 #include "resp_parser.h"
 #include "datastore/string_store.h"
 #include "datastore/hash_store.h"
@@ -9,46 +9,73 @@
 #include "datastore/zset_store.h"
 
 // ---------------------------------------------------------------------------
-// Command dispatch table. is_write is recorded per-command now (Phase 2)
-// even though nothing consumes it yet, so Phase 5 (AOF) and Phase 6
-// (replication) don't have to retrofit a write/read classification later --
-// per the original plan.
+// Command dispatch.
+//
+// Each handler writes its RESP reply into conn.write_buffer and reports, via
+// CommandContext, whether it actually changed the dataset and in what
+// canonical form. execute_command() then passes exactly those records to
+// record_write(), the single funnel that feeds the AOF and replication.
+// Failed commands (wrong arity, wrong type, not an integer...) and no-op
+// writes (DEL of a missing key, SET NX on an existing key) therefore never
+// reach the log (F11).
+//
+// "Canonical" means replay-safe: relative times are turned into absolute
+// wall-clock deadlines (SET ... EX 10 -> SET ... PXAT <ms>, EXPIRE ->
+// PEXPIREAT), so replaying the log later, or on a replica, gives the same
+// deadline rather than restarting the timer.
 // ---------------------------------------------------------------------------
-using CommandHandler = std::function<void(ClientConnection &, const std::vector<std::string> &)>;
+struct CommandContext
+{
+    bool mutated = false;
+    std::vector<std::vector<std::string>> records; // empty + mutated => log the command as sent
+
+    // The command changed state and replays correctly as sent.
+    void dirty() { mutated = true; }
+
+    // The command changed state; log `argv` (possibly several) instead.
+    void log(std::vector<std::string> argv)
+    {
+        mutated = true;
+        records.push_back(std::move(argv));
+    }
+};
+
+using CommandHandler = void (*)(ClientConnection &, const std::vector<std::string> &, CommandContext &);
 
 struct CommandSpec
 {
     CommandHandler handler;
-    bool is_write;
-    bool self_logs_aof = false;
+    bool is_write; // refused with -READONLY on a replica (see replication.h)
 };
 
 // Looks up args[0] (case-insensitively) and invokes the matching handler,
 // writing the RESP-encoded reply into conn.write_buffer. Unknown commands
 // produce a "-ERR unknown command" reply.
-//
-// Deliberately NOT implemented yet: the follower read-only check
-// (conn.is_master_link / server replication role) from the plan's
-// execute_command design. That requires a Role/server_role concept that
-// does not exist anywhere in the codebase as of Phase 2 -- adding it here
-// would mean inventing state with no other consumer. Belongs to Phase 6.
 void execute_command(ClientConnection &conn, const std::vector<std::string> &args);
 
+// The one place a mutation is recorded: AOF append, change counter and
+// replication stream. Not called during AOF replay.
+void record_write(const std::vector<std::string> &argv);
+
+// TEST/INTROSPECTION hook: called with every record passed to
+// record_write(). Pass nullptr to remove.
+using WriteObserver = std::function<void(const std::vector<std::string> &)>;
+void set_write_observer(WriteObserver observer);
+
+// Names of every registered command, for the README and COMMAND.
+std::vector<std::string> command_names();
+
 // ---------------------------------------------------------------------------
-// The four datastore instances, formerly anonymous-namespace statics local
-// to command_dispatch.cpp. Given external linkage here (Phase 5, RDB work)
-// so rdb.cpp can walk them via for_each()/load_raw() without duplicating
-// dispatch logic -- same rationale, and same g_server-style raw-global
-// pattern, as the Server* global declared in server.h.
+// The four datastore instances. Raw globals on purpose, like g_server in
+// server.h: the server is single-threaded and there is exactly one
+// keyspace, so passing them through every handler signature would add noise
+// without adding safety. rdb.cpp walks them via for_each()/load_raw().
 // ---------------------------------------------------------------------------
 extern StringStore g_string_store;
 extern HashStore g_hash_store;
 extern ListStore g_list_store;
 extern ZsetStore g_zset_store;
 
-// Current wall-clock time in milliseconds since the Unix epoch. Formerly
-// anonymous-namespace-local; given external linkage so rdb.cpp can use the
-// same conversion for RDB's TTL representation as AOF's PEXPIREAT already
-// does (see command_dispatch.cpp's original comment on this function,
-// carried forward unchanged).
+// Current wall-clock time in milliseconds since the Unix epoch, the clock
+// used for every absolute deadline on disk or on the wire.
 long long wall_clock_now_ms();

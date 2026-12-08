@@ -76,7 +76,7 @@ namespace
     void test_zincrby_new_member()
     {
         ZsetStore zs;
-        double new_score = zs.zincrby("z1", 5.0, "a");
+        double new_score = zs.zincrby("z1", 5.0, "a").value();
         check(new_score == 5.0, "zincrby: new member gets score == increment");
         check(zs.zscore("z1", "a") == std::optional<double>(5.0), "zincrby: new member persisted correctly");
     }
@@ -85,7 +85,7 @@ namespace
     {
         ZsetStore zs;
         zs.zadd("z1", {{10.0, "a"}});
-        double new_score = zs.zincrby("z1", 3.5, "a");
+        double new_score = zs.zincrby("z1", 3.5, "a").value();
         check(new_score == 13.5, "zincrby: existing member incremented correctly");
         check(zs.zscore("z1", "a") == std::optional<double>(13.5), "zincrby: incremented score persisted");
     }
@@ -94,7 +94,7 @@ namespace
     {
         ZsetStore zs;
         zs.zadd("z1", {{10.0, "a"}});
-        double new_score = zs.zincrby("z1", -4.0, "a");
+        double new_score = zs.zincrby("z1", -4.0, "a").value();
         check(new_score == 6.0, "zincrby: negative increment decreases score");
     }
 

@@ -59,6 +59,7 @@ respstore_unit_test(zset_store)
 respstore_unit_test(hash_store_ttl)
 respstore_unit_test(list_store_ttl)
 respstore_unit_test(zset_store_ttl)
+respstore_unit_test(correctness)
 
 # Integration tests: start the real respstore binary as a child process and
 # talk to it over TCP (see tests/test_util.h ServerProcess/RespClient).
@@ -75,3 +76,4 @@ respstore_integration_test(integration_basic)
 respstore_integration_test(integration_network)
 respstore_integration_test(integration_persistence)
 respstore_integration_test(crash_recovery)
+respstore_integration_test(integration_aof_records)

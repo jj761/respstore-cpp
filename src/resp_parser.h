@@ -91,3 +91,9 @@ std::string encode_bulk_string(const std::string &s);
 std::string encode_null_bulk_string();
 std::string encode_null_array();
 std::string encode_resp_array(const std::vector<std::string> &items);
+
+// Append-in-place variants used on the reply path: they write straight into
+// the connection's output buffer instead of building a temporary string and
+// copying it, which matters for multi-megabyte values.
+void append_bulk_string(std::string &out, const std::string &s);
+void append_resp_array(std::string &out, const std::vector<std::string> &items);

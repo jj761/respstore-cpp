@@ -1,17 +1,16 @@
 #include "skiplist.h"
 #include <cassert>
+#include <cmath>
 
 SkipList::SkipList()
-    : level_(1), length_(0), rng_(std::random_device{}()), unit_dist_(0.0, 1.0)
+    : level_(1), length_(0)
 {
-    // Header is a sentinel node: never holds real data, always has kMaxLevel
-    // forward pointers so we never need to resize it as level_ grows.
-    header_ = new SkipListNode(kMaxLevel, 0.0, "");
-    for (int i = 0; i < kMaxLevel; ++i)
-    {
-        header_->level[i].forward = nullptr;
-        header_->level[i].span = 0;
-    }
+    // Header is a sentinel node that never holds real data. It starts with a
+    // single level and grows in insert() when the list's level grows,
+    // instead of allocating all kMaxLevel (32) levels up front.
+    header_ = new SkipListNode(1, 0.0, "");
+    header_->level[0].forward = nullptr;
+    header_->level[0].span = 0;
     tail_ = nullptr;
 }
 
@@ -29,10 +28,19 @@ SkipList::~SkipList()
 
 int SkipList::randomLevel()
 {
+    // xorshift64*: 8 bytes of state, plenty of quality for level selection.
+    static uint64_t state = 0x9E3779B97F4A7C15ULL;
     int lvl = 1;
-    // P(level i) = kP^(i-1), capped at kMaxLevel.
-    while (unit_dist_(rng_) < kP && lvl < kMaxLevel)
+    // P(level i) = kP^(i-1), capped at kMaxLevel. kP = 0.25 means "two
+    // random bits are both zero", so take two bits per step.
+    while (lvl < kMaxLevel)
     {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        uint64_t r = state * 0x2545F4914F6CDD1DULL;
+        if ((r >> 62) != 0)
+            break;
         ++lvl;
     }
     return lvl;
@@ -40,6 +48,7 @@ int SkipList::randomLevel()
 
 void SkipList::insert(double score, const std::string &member)
 {
+    assert(!std::isnan(score) && "NaN scores must be rejected before reaching the skiplist");
     SkipListNode *update[kMaxLevel];
     unsigned long rank[kMaxLevel];
 
@@ -60,6 +69,7 @@ void SkipList::insert(double score, const std::string &member)
     int new_level = randomLevel();
     if (new_level > level_)
     {
+        header_->level.resize(static_cast<size_t>(new_level), SkipListNode::Level{nullptr, 0});
         // New top levels: header currently spans the *entire* list at these
         // levels (since nothing above level_ exists yet), and they'll now
         // point at the new node instead.

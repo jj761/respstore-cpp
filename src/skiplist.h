@@ -5,7 +5,7 @@
 #include <vector>
 #include <optional>
 #include <utility>
-#include <random>
+#include <cstdint>
 
 // Skip list ordered by (score, member), ties broken lexicographically by
 // member. Supports O(log n) insert, erase, rank lookup, and rank-indexed
@@ -67,10 +67,10 @@ private:
     int level_; // current highest level in use, 1-based
     unsigned long length_;
 
-    std::mt19937 rng_;
-    std::uniform_real_distribution<double> unit_dist_;
-
-    int randomLevel();
+    // One generator shared by every skiplist (the server is single-
+    // threaded). Each SkipList used to embed its own std::mt19937, about 5 KB
+    // of state, which made a one-member sorted set cost ~6 KB (F8).
+    static int randomLevel();
 
     static bool less(double s1, const std::string &m1, double s2, const std::string &m2)
     {

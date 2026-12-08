@@ -1,6 +1,7 @@
 #include "resp_parser.h"
 
 #include <charconv>
+#include <cstdio>
 #include <limits>
 
 namespace
@@ -188,4 +189,27 @@ std::string encode_resp_array(const std::vector<std::string> &items)
         out += encode_bulk_string(item);
     }
     return out;
+}
+
+void append_bulk_string(std::string &out, const std::string &s)
+{
+    char header[32];
+    int n = std::snprintf(header, sizeof(header), "$%zu\r\n", s.size());
+    out.reserve(out.size() + static_cast<size_t>(n) + s.size() + 2);
+    out.append(header, static_cast<size_t>(n));
+    out.append(s);
+    out.append("\r\n", 2);
+}
+
+void append_resp_array(std::string &out, const std::vector<std::string> &items)
+{
+    size_t total = 16;
+    for (const auto &item : items)
+        total += item.size() + 16;
+    out.reserve(out.size() + total);
+    char header[32];
+    int n = std::snprintf(header, sizeof(header), "*%zu\r\n", items.size());
+    out.append(header, static_cast<size_t>(n));
+    for (const auto &item : items)
+        append_bulk_string(out, item);
 }

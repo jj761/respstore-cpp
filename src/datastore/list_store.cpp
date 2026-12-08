@@ -44,41 +44,6 @@ namespace
     }
 } // namespace
 
-ListEntry *ListStore::find_valid(const std::string &key)
-{
-    auto it = store_.find(key);
-    if (it == store_.end())
-    {
-        return nullptr;
-    }
-    if (it->second.expires_at.has_value() &&
-        std::chrono::steady_clock::now() >= *it->second.expires_at)
-    {
-        store_.erase(it);
-        return nullptr;
-    }
-    return &it->second;
-}
-
-const ListEntry *ListStore::find_valid(const std::string &key) const
-{
-    auto it = store_.find(key);
-    if (it == store_.end())
-    {
-        return nullptr;
-    }
-    if (it->second.expires_at.has_value() &&
-        std::chrono::steady_clock::now() >= *it->second.expires_at)
-    {
-        // Const overload cannot erase. See HashStore's identical const
-        // find_valid for the same rationale: an expired-but-not-yet-swept
-        // key is treated as absent for this lookup, entry lingers until
-        // the next non-const access evicts it.
-        return nullptr;
-    }
-    return &it->second;
-}
-
 long long ListStore::lpush(const std::string &key, const std::vector<std::string> &values)
 {
     find_valid(key); // evict if expired; no-op otherwise
@@ -188,62 +153,8 @@ long long ListStore::llen(const std::string &key) const
     return static_cast<long long>(entry->items.size());
 }
 
-bool ListStore::exists(const std::string &key) const
-{
-    return find_valid(key) != nullptr;
-}
-
-bool ListStore::del(const std::string &key)
-{
-    return store_.erase(key) > 0;
-}
-
-bool ListStore::expire(const std::string &key, long long seconds)
-{
-    ListEntry *entry = find_valid(key);
-    if (entry == nullptr)
-    {
-        return false;
-    }
-    entry->expires_at = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
-    return true;
-}
-
-long long ListStore::ttl(const std::string &key)
-{
-    ListEntry *entry = find_valid(key);
-    if (entry == nullptr)
-    {
-        return -2;
-    }
-    if (!entry->expires_at.has_value())
-    {
-        return -1;
-    }
-    auto remaining = *entry->expires_at - std::chrono::steady_clock::now();
-    auto secs = std::chrono::duration_cast<std::chrono::seconds>(remaining);
-    if (secs.count() <= 0)
-    {
-        secs = std::chrono::seconds(1);
-    }
-    return secs.count();
-}
-
-void ListStore::for_each(const std::function<void(const std::string &, const ListEntry &)> &callback) const
-{
-    auto now = std::chrono::steady_clock::now();
-    for (const auto &kv : store_)
-    {
-        if (kv.second.expires_at.has_value() && now >= *kv.second.expires_at)
-        {
-            continue;
-        }
-        callback(kv.first, kv.second);
-    }
-}
-
 void ListStore::load_raw(const std::string &key, const std::deque<std::string> &items_deque,
-                         std::optional<std::chrono::steady_clock::time_point> expires_at)
+                         Deadline expires_at)
 {
     ListEntry &entry = store_[key];
     entry.items = items_deque;

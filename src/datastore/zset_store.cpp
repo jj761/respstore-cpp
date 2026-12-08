@@ -1,42 +1,12 @@
 #include "zset_store.h"
 
-ZsetStore::ZsetEntry *ZsetStore::find_valid(const std::string &key)
-{
-    auto it = store_.find(key);
-    if (it == store_.end())
-    {
-        return nullptr;
-    }
-    if (it->second.expires_at.has_value() &&
-        std::chrono::steady_clock::now() >= *it->second.expires_at)
-    {
-        store_.erase(it);
-        return nullptr;
-    }
-    return &it->second;
-}
-
-const ZsetStore::ZsetEntry *ZsetStore::find_valid(const std::string &key) const
-{
-    auto it = store_.find(key);
-    if (it == store_.end())
-    {
-        return nullptr;
-    }
-    if (it->second.expires_at.has_value() &&
-        std::chrono::steady_clock::now() >= *it->second.expires_at)
-    {
-        // Const overload cannot erase. Same rationale as HashStore/ListStore:
-        // an expired-but-not-yet-swept key is treated as absent for this
-        // lookup, entry lingers until the next non-const access evicts it.
-        return nullptr;
-    }
-    return &it->second;
-}
+#include <cmath>
 
 long long ZsetStore::zadd(const std::string &key,
-                          const std::vector<std::pair<double, std::string>> &pairs)
+                          const std::vector<std::pair<double, std::string>> &pairs,
+                          long long *changed)
 {
+    long long rescored = 0;
     find_valid(key); // evict if expired; no-op otherwise
     ZsetEntry &entry = store_[key];
     long long added = 0;
@@ -58,10 +28,13 @@ long long ZsetStore::zadd(const std::string &key,
             entry.sl.erase(it->second, member);
             entry.sl.insert(score, member);
             it->second = score;
+            ++rescored;
         }
         // same-score no-op: nothing to do.
     }
 
+    if (changed != nullptr)
+        *changed = added + rescored;
     return added;
 }
 
@@ -96,9 +69,17 @@ std::optional<long long> ZsetStore::zrank(const std::string &key, const std::str
     return static_cast<long long>(rank.value());
 }
 
-double ZsetStore::zincrby(const std::string &key, double increment, const std::string &member)
+std::optional<double> ZsetStore::zincrby(const std::string &key, double increment, const std::string &member)
 {
-    find_valid(key); // evict if expired; no-op otherwise
+    ZsetEntry *existing = find_valid(key); // also evicts if expired
+    if (existing != nullptr)
+    {
+        auto old = existing->scores.find(member);
+        if (old != existing->scores.end() && std::isnan(old->second + increment))
+            return std::nullopt;
+    }
+    if (std::isnan(increment))
+        return std::nullopt;
     ZsetEntry &entry = store_[key];
     auto it = entry.scores.find(member);
     if (it == entry.scores.end())
@@ -191,77 +172,28 @@ long long ZsetStore::zcard(const std::string &key) const
     return static_cast<long long>(entry->sl.length());
 }
 
-bool ZsetStore::exists(const std::string &key) const
-{
-    return find_valid(key) != nullptr;
-}
-
-bool ZsetStore::del(const std::string &key)
-{
-    return store_.erase(key) > 0;
-}
-
-bool ZsetStore::expire(const std::string &key, long long seconds)
-{
-    ZsetEntry *entry = find_valid(key);
-    if (entry == nullptr)
-    {
-        return false;
-    }
-    entry->expires_at = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
-    return true;
-}
-
-long long ZsetStore::ttl(const std::string &key)
-{
-    ZsetEntry *entry = find_valid(key);
-    if (entry == nullptr)
-    {
-        return -2;
-    }
-    if (!entry->expires_at.has_value())
-    {
-        return -1;
-    }
-    auto remaining = *entry->expires_at - std::chrono::steady_clock::now();
-    auto secs = std::chrono::duration_cast<std::chrono::seconds>(remaining);
-    if (secs.count() <= 0)
-    {
-        secs = std::chrono::seconds(1);
-    }
-    return secs.count();
-}
-
-void ZsetStore::for_each(const std::function<void(const std::string &, const ZsetEntry &)> &callback) const
-{
-    // Skip expired-but-not-yet-lazily-evicted entries, consistent with the
-    // const find_valid() overload's treatment of expiry (it can't erase, but
-    // it also never surfaces such an entry to a caller). This keeps for_each
-    // (and therefore RDB save) from being the one path in this class where
-    // an already-expired key is still observable. Note: this makes for_each
-    // iterate *live* entries, not literally every entry in store_ -- the
-    // yielded count can be less than store_.size().
-    auto now = std::chrono::steady_clock::now();
-    for (const auto &kv : store_)
-    {
-        if (kv.second.expires_at.has_value() && now >= *kv.second.expires_at)
-        {
-            continue;
-        }
-        callback(kv.first, kv.second);
-    }
-}
-
 void ZsetStore::load_raw(const std::string &key,
                          const std::vector<std::pair<double, std::string>> &pairs,
-                         std::optional<std::chrono::steady_clock::time_point> expires_at)
+                         Deadline expires_at)
 {
+    // Start from an empty entry even if the key was already present, so a
+    // duplicate record in a snapshot replaces rather than merges.
+    store_.erase(key);
     ZsetEntry &entry = store_[key];
     for (const auto &pr : pairs)
     {
         double score = pr.first;
         const std::string &member = pr.second;
-        entry.scores[member] = score;
+        auto it = entry.scores.find(member);
+        if (it != entry.scores.end())
+        {
+            entry.sl.erase(it->second, member);
+            it->second = score;
+        }
+        else
+        {
+            entry.scores.emplace(member, score);
+        }
         entry.sl.insert(score, member);
     }
     entry.expires_at = expires_at;

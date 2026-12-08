@@ -1,12 +1,12 @@
 #pragma once
 
+#include "datastore/keyed_store.h"
+
 #include <deque>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
-#include <chrono>
-#include <functional>
 
 // ListStore: backs LPUSH/RPUSH/LPOP/RPOP/LRANGE/LLEN.
 // One ListEntry (deque + optional TTL) per key, stored in an unordered_map.
@@ -19,17 +19,16 @@
 // convention (Phase 4, Session 5) for the same reason: consistency across
 // datastore/*.h so command_dispatch.cpp treats all types uniformly.
 //
-// TTL support mirrors HashStore's pattern (unified keyspace/TTL effort):
-// lazy eviction only via find_valid, no active sweep. Pushing onto an
+// Keyspace and TTL behavior comes from KeyedStore. Pushing onto an
 // existing, non-expired key preserves that key's TTL; pushing onto a
 // brand-new or just-expired key starts with no TTL.
 struct ListEntry
 {
     std::deque<std::string> items;
-    std::optional<std::chrono::steady_clock::time_point> expires_at;
+    Deadline expires_at;
 };
 
-class ListStore
+class ListStore : public KeyedStore<ListEntry>
 {
 public:
     // Pushes value(s) onto the left (head) of the list at key, creating the
@@ -74,31 +73,10 @@ public:
     // Returns the list's length, or 0 if the key doesn't exist.
     long long llen(const std::string &key) const;
 
-    // True if the key currently holds a (non-empty, by construction) list.
-    bool exists(const std::string &key) const;
-
-    // True if key existed (expired-but-lingering counts) and was removed.
-    bool del(const std::string &key);
-
-    // False if key doesn't exist or is already expired. Otherwise sets the
-    // key's TTL to `seconds` from now and returns true.
-    bool expire(const std::string &key, long long seconds);
-
-    // -2 if key doesn't exist. -1 if key exists with no TTL set. Otherwise
-    // seconds remaining (minimum 1, per HashStore's truncation convention).
-    long long ttl(const std::string &key);
-
-    void for_each(const std::function<void(const std::string &key, const ListEntry &entry)> &callback) const;
-
     void load_raw(const std::string &key, const std::deque<std::string> &items_deque,
-                  std::optional<std::chrono::steady_clock::time_point> expires_at);
+                  Deadline expires_at);
 
 private:
-    std::unordered_map<std::string, ListEntry> store_;
-
     // Shared pop logic for lpop/rpop; `from_left` selects which end.
     std::optional<std::vector<std::string>> pop_impl(const std::string &key, long long count, bool from_left);
-
-    ListEntry *find_valid(const std::string &key);
-    const ListEntry *find_valid(const std::string &key) const;
 };

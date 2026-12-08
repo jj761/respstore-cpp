@@ -1,36 +1,5 @@
 #include "datastore/hash_store.h"
 
-HashEntry *HashStore::find_valid(const std::string &key)
-{
-    auto it = store_.find(key);
-    if (it == store_.end())
-    {
-        return nullptr;
-    }
-    if (it->second.expires_at.has_value() &&
-        std::chrono::steady_clock::now() >= *it->second.expires_at)
-    {
-        store_.erase(it);
-        return nullptr;
-    }
-    return &it->second;
-}
-const HashEntry *
-HashStore::find_valid(const std::string &key) const
-{
-    auto it = store_.find(key);
-    if (it == store_.end())
-    {
-        return nullptr;
-    }
-    if (it->second.expires_at.has_value() &&
-        std::chrono::steady_clock::now() >= *it->second.expires_at)
-    {
-        return nullptr;
-    }
-    return &it->second;
-}
-
 bool HashStore::hset(const std::string &key, const std::string &field, const std::string &value)
 {
     HashEntry *existing = find_valid(key);
@@ -117,63 +86,15 @@ std::vector<std::string> HashStore::hgetall(const std::string &key) const
     return out;
 }
 
-bool HashStore::exists(const std::string &key) const
+long long HashStore::hlen(const std::string &key) const
 {
-    return find_valid(key) != nullptr;
-}
-
-bool HashStore::del(const std::string &key)
-{
-    return store_.erase(key) > 0;
-}
-
-bool HashStore::expire(const std::string &key, long long seconds)
-{
-    HashEntry *entry = find_valid(key);
-    if (entry == nullptr)
-    {
-        return false;
-    }
-    entry->expires_at = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
-    return true;
-}
-
-long long HashStore::ttl(const std::string &key)
-{
-    HashEntry *entry = find_valid(key);
-    if (entry == nullptr)
-    {
-        return -2;
-    }
-    if (!entry->expires_at.has_value())
-    {
-        return -1;
-    }
-    auto remaining = *entry->expires_at - std::chrono::steady_clock::now();
-    auto secs = std::chrono::duration_cast<std::chrono::seconds>(remaining);
-    if (secs.count() <= 0)
-    {
-        secs = std::chrono::seconds(1);
-    }
-    return secs.count();
-}
-
-void HashStore::for_each(const std::function<void(const std::string &, const HashEntry &)> &callback) const
-{
-    auto now = std::chrono::steady_clock::now();
-    for (const auto &kv : store_)
-    {
-        if (kv.second.expires_at.has_value() && now >= *kv.second.expires_at)
-        {
-            continue;
-        }
-        callback(kv.first, kv.second);
-    }
+    const HashEntry *entry = find_valid(key);
+    return entry == nullptr ? 0 : static_cast<long long>(entry->fields.size());
 }
 
 void HashStore::load_raw(const std::string &key,
                          const std::unordered_map<std::string, std::string> &fields_map,
-                         std::optional<std::chrono::steady_clock::time_point> expires_at)
+                         Deadline expires_at)
 {
     HashEntry &entry = store_[key];
     entry.fields = fields_map;

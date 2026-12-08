@@ -106,19 +106,17 @@ namespace
 
     // 0 = no TTL. Otherwise an absolute wall-clock millisecond timestamp,
     // same convention as AOF's PEXPIREAT entries -- converted from the
-    // store's steady_clock expires_at by computing the remaining duration
+    // store's steady-clock deadline by computing the remaining duration
     // right now and adding it to wall_clock_now_ms(). steady_clock alone
     // can't be written directly: it has no defined relationship to
     // wall-clock time across a process restart.
-    uint64_t expires_at_to_wire(const std::optional<std::chrono::steady_clock::time_point> &expires_at)
+    uint64_t expires_at_to_wire(const Deadline &expires_at)
     {
         if (!expires_at.has_value())
         {
             return 0;
         }
-        auto remaining = *expires_at - std::chrono::steady_clock::now();
-        long long remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(remaining).count();
-        long long abs_ms = wall_clock_now_ms() + remaining_ms;
+        long long abs_ms = expiry::saturating_add(wall_clock_now_ms(), expiry::remaining_ms(*expires_at));
         // for_each() already skips expired keys, so this only matters for a
         // key that expires in the instant between that check and this one.
         // Writing at least 1 keeps it from being confused with "no TTL";
@@ -126,14 +124,14 @@ namespace
         return abs_ms > 0 ? static_cast<uint64_t>(abs_ms) : 1;
     }
 
-    std::optional<std::chrono::steady_clock::time_point> wire_to_expires_at(uint64_t abs_ms)
+    Deadline wire_to_expires_at(uint64_t abs_ms)
     {
         if (abs_ms == 0)
         {
             return std::nullopt;
         }
         long long remaining_ms = static_cast<long long>(abs_ms) - wall_clock_now_ms();
-        return std::chrono::steady_clock::now() + std::chrono::milliseconds(remaining_ms);
+        return expiry::deadline_after_ms(remaining_ms);
     }
 
     void write_snapshot(RdbWriter &w, uint64_t covered_seq)

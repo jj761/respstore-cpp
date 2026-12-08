@@ -5,26 +5,36 @@
 #include <vector>
 #include <optional>
 #include <utility>
-#include <chrono>
-#include <functional>
+#include "datastore/keyed_store.h"
+#include "skiplist.h"
 
-#include "../skiplist.h"
+class ZsetStore;
 
-class ZsetStore
+struct ZsetEntry
+{
+    std::unordered_map<std::string, double> scores; // O(1) ZSCORE/existence lookup
+    SkipList sl;                                    // ordered view for ZRANGE/ZRANK
+    Deadline expires_at;
+};
+
+// Sorted sets. Scores are never NaN: the command layer rejects NaN input and
+// NaN results (inf + -inf) before they get here, because NaN compares
+// unequal to everything, including itself, which would corrupt the skiplist
+// order and make members impossible to find or remove (F3).
+class ZsetStore : public KeyedStore<ZsetEntry>
 {
 public:
-    struct ZsetEntry
-    {
-        std::unordered_map<std::string, double> scores; // O(1) ZSCORE/existence lookup
-        SkipList sl;                                    // ordered view for ZRANGE/ZRANK
-        std::optional<std::chrono::steady_clock::time_point> expires_at;
-    };
+    // Kept as a nested name for existing code that says ZsetStore::ZsetEntry.
+    using ZsetEntry = ::ZsetEntry;
 
     // Adds/updates members. Returns count of *newly added* members only
     // (re-scores of existing members update the score but are not counted,
     // matching real Redis's default, unflagged ZADD reply).
+    // If `changed` is non-null it receives added + re-scored members (what
+    // ZADD CH reports, and what decides whether anything needs logging).
     long long zadd(const std::string &key,
-                   const std::vector<std::pair<double, std::string>> &pairs);
+                   const std::vector<std::pair<double, std::string>> &pairs,
+                   long long *changed = nullptr);
 
     std::optional<double> zscore(const std::string &key, const std::string &member) const;
 
@@ -32,8 +42,9 @@ public:
     std::optional<long long> zrank(const std::string &key, const std::string &member) const;
 
     // Creates the key/member with score == increment if either doesn't exist yet
-    // (matches real Redis). Always returns the new score.
-    double zincrby(const std::string &key, double increment, const std::string &member);
+    // (matches real Redis). Returns the new score, or nullopt WITHOUT changing
+    // anything if the result would be NaN (e.g. inf + -inf).
+    std::optional<double> zincrby(const std::string &key, double increment, const std::string &member);
 
     // Same Redis-style negative-index translation/clamping convention as
     // ListStore::lrange. Missing key -> empty vector, not an error.
@@ -50,29 +61,9 @@ public:
     long long zrem(const std::string &key, const std::vector<std::string> &members);
 
     long long zcard(const std::string &key) const;
-    bool exists(const std::string &key) const;
-
-    // True if key existed (expired-but-lingering counts) and was removed.
-    bool del(const std::string &key);
-
-    // False if key doesn't exist or is already expired. Otherwise sets the
-    // key's TTL to `seconds` from now and returns true.
-    bool expire(const std::string &key, long long seconds);
-
-    // -2 if key doesn't exist. -1 if key exists with no TTL set. Otherwise
-    // seconds remaining (minimum 1, per HashStore/ListStore's truncation
-    // convention).
-    long long ttl(const std::string &key);
-
-    void for_each(const std::function<void(const std::string &key, const ZsetEntry &entry)> &callback) const;
 
     void load_raw(const std::string &key,
                   const std::vector<std::pair<double, std::string>> &pairs,
-                  std::optional<std::chrono::steady_clock::time_point> expires_at);
+                  Deadline expires_at);
 
-private:
-    std::unordered_map<std::string, ZsetEntry> store_;
-
-    ZsetEntry *find_valid(const std::string &key);
-    const ZsetEntry *find_valid(const std::string &key) const;
 };

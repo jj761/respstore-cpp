@@ -1,40 +1,32 @@
 #pragma once
+#include "datastore/keyed_store.h"
+
 #include <string>
 #include <unordered_map>
 #include <vector>
-#include <optional>
-#include <chrono>
-#include <functional>
 
+// HashStore: backs HSET/HGET/HDEL/HGETALL/HEXISTS/HLEN/HMGET. A key exists
+// only while its hash has at least one field (an emptied hash is erased),
+// matching Redis. TTL behavior comes from KeyedStore: adding or overwriting
+// fields keeps an existing key's TTL; a brand-new key starts without one.
 struct HashEntry
 {
     std::unordered_map<std::string, std::string> fields;
-    std::optional<std::chrono::steady_clock::time_point> expires_at;
+    Deadline expires_at;
 };
 
-class HashStore
+class HashStore : public KeyedStore<HashEntry>
 {
 public:
+    // True if `field` is new (Redis's HSET counts only new fields).
     bool hset(const std::string &key, const std::string &field, const std::string &value);
     bool hget(const std::string &key, const std::string &field, std::string &out_value) const;
     size_t hdel(const std::string &key, const std::vector<std::string> &fields);
     bool hexists(const std::string &key, const std::string &field) const;
     std::vector<std::string> hgetall(const std::string &key) const;
-
-    bool exists(const std::string &key) const;
-    bool del(const std::string &key);
-    bool expire(const std::string &key, long long seconds);
-    long long ttl(const std::string &key);
-
-    void for_each(const std::function<void(const std::string &key, const HashEntry &entry)> &callback) const;
+    long long hlen(const std::string &key) const;
 
     void load_raw(const std::string &key,
                   const std::unordered_map<std::string, std::string> &fields_map,
-                  std::optional<std::chrono::steady_clock::time_point> expires_at);
-
-private:
-    std::unordered_map<std::string, HashEntry> store_;
-
-    HashEntry *find_valid(const std::string &key);
-    const HashEntry *find_valid(const std::string &key) const;
+                  Deadline expires_at);
 };

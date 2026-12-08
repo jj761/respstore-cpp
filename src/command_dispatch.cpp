@@ -1,8 +1,4 @@
 #include "command_dispatch.h"
-#include "datastore/string_store.h"
-#include "datastore/hash_store.h"
-#include "datastore/list_store.h"
-#include "datastore/zset_store.h"
 #include "aof.h"
 #include "persistence.h"
 #include "rdb.h"
@@ -12,37 +8,26 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
-#include <iomanip>
+#include <limits>
 #include <optional>
-#include <sstream>
+#include <string_view>
 #include <sys/types.h>
 #include <unistd.h>
 #include <unordered_map>
 
 // ---------------------------------------------------------------------------
-// The four datastore instances. Formerly anonymous-namespace statics local
-// to this file; moved to file scope (external linkage, matching the extern
-// declarations in command_dispatch.h) so rdb.cpp can walk them via
-// for_each()/load_raw() for RDB save/load, without duplicating dispatch
-// logic. Same rationale and pattern as the Server* global in server.h.
+// The four datastore instances (declared extern in command_dispatch.h).
 // ---------------------------------------------------------------------------
 StringStore g_string_store;
 HashStore g_hash_store;
 ListStore g_list_store;
 ZsetStore g_zset_store;
 
-// Current wall-clock time in milliseconds since the Unix epoch, used for
-// computing PEXPIREAT's absolute timestamp (AOF) and, now, RDB's TTL
-// representation. Deliberately system_clock, not steady_clock --
-// steady_clock has no defined relationship to wall-clock time (see
-// string_store.h's own comment on this), so it cannot produce a timestamp
-// that means anything on a fresh process after a restart. This is a
-// genuinely separate clock reading from the steady_clock-based expires_at
-// each store computes for its own live in-memory TTL tracking; the two are
-// not expected to agree bit-for-bit, only to represent the same real-world
-// instant. Formerly anonymous-namespace-local; moved to file scope
-// (external linkage, matching command_dispatch.h) so rdb.cpp can reuse it.
+// Wall clock (system_clock), not steady_clock: this is the clock for
+// absolute deadlines that must mean the same instant after a restart or on
+// another machine. In-memory deadlines use steady_clock (see expiry.h).
 long long wall_clock_now_ms()
 {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -52,18 +37,10 @@ long long wall_clock_now_ms()
 
 namespace
 {
+    WriteObserver g_write_observer;
 
-    // Cross-type keyspace lookup for DEL/EXISTS/EXPIRE/TTL/TYPE/PEXPIREAT.
-    //
-    // The four stores are independent maps -- nothing prevents the same key
-    // string from existing in more than one store simultaneously (e.g. SET
-    // foo bar followed by LPUSH foo x both succeed today). That's a known,
-    // deliberately out-of-scope gap (see project notes), not something this
-    // helper fixes. What this helper does is give these commands
-    // deterministic behavior if that ever happens: fixed check order
-    // string -> hash -> list -> zset, act on the first match only. In the
-    // expected/normal case (a key belongs to exactly one store) this is
-    // just a plain single-store lookup.
+    // Cross-type keyspace lookup for DEL/EXISTS/EXPIRE/TTL/TYPE and friends.
+    // Fixed check order string -> hash -> list -> zset, first match wins.
     enum class KeyType
     {
         None,
@@ -84,6 +61,25 @@ namespace
         if (g_zset_store.exists(key))
             return KeyType::Zset;
         return KeyType::None;
+    }
+
+    // Removes `key` from whichever store holds it. True if something was removed.
+    bool delete_key(const std::string &key)
+    {
+        switch (find_key_type(key))
+        {
+        case KeyType::String:
+            return g_string_store.del(key);
+        case KeyType::Hash:
+            return g_hash_store.del(key);
+        case KeyType::List:
+            return g_list_store.del(key);
+        case KeyType::Zset:
+            return g_zset_store.del(key);
+        case KeyType::None:
+            break;
+        }
+        return false;
     }
 
     std::string to_upper(const std::string &s)
@@ -107,15 +103,18 @@ namespace
     void send_simple(ClientConnection &conn, const std::string &s) { conn.write_buffer += encode_simple_string(s); }
     void send_error(ClientConnection &conn, const std::string &s) { conn.write_buffer += encode_error(s); }
     void send_integer(ClientConnection &conn, long long n) { conn.write_buffer += encode_integer(n); }
-    void send_bulk(ClientConnection &conn, const std::string &s) { conn.write_buffer += encode_bulk_string(s); }
+    void send_bulk(ClientConnection &conn, const std::string &s) { append_bulk_string(conn.write_buffer, s); }
     void send_null_bulk(ClientConnection &conn) { conn.write_buffer += encode_null_bulk_string(); }
-    void send_array(ClientConnection &conn, const std::vector<std::string> &items) { conn.write_buffer += encode_resp_array(items); }
+    void send_array(ClientConnection &conn, const std::vector<std::string> &items) { append_resp_array(conn.write_buffer, items); }
     void send_null_array(ClientConnection &conn) { conn.write_buffer += encode_null_array(); }
 
     void send_wrong_arity(ClientConnection &conn, const std::string &command_name)
     {
         send_error(conn, "ERR wrong number of arguments for '" + to_lower(command_name) + "' command");
     }
+
+    const char *const kNotInteger = "ERR value is not an integer or out of range";
+    const char *const kNotFloat = "ERR value is not a valid float";
 
     bool parse_strict_ll(const std::string &s, long long &out)
     {
@@ -127,32 +126,86 @@ namespace
         return result.ec == std::errc() && result.ptr == s.data() + s.size();
     }
 
-    bool parse_strict_double(const std::string &s, double &out)
+    // Parses a score or increment. Accepts what Redis accepts (an optional
+    // leading '+', "inf"/"+inf"/"-inf") and rejects NaN in every spelling:
+    // a NaN score corrupts the skiplist order (F3).
+    bool parse_score(const std::string &s, double &out)
     {
-        if (s.empty())
+        std::string_view v(s);
+        if (!v.empty() && v[0] == '+')
         {
-            return false;
+            v.remove_prefix(1);
+            if (!v.empty() && (v[0] == '+' || v[0] == '-'))
+                return false;
         }
-        auto result = std::from_chars(s.data(), s.data() + s.size(), out);
-        return result.ec == std::errc() && result.ptr == s.data() + s.size();
+        if (v.empty())
+            return false;
+        auto result = std::from_chars(v.data(), v.data() + v.size(), out);
+        if (result.ec != std::errc() || result.ptr != v.data() + v.size())
+            return false;
+        return !std::isnan(out);
     }
 
+    // Shortest representation that parses back to the same double, which is
+    // what Redis 7 prints (0.1 -> "0.1", not "0.10000000000000001"). Also
+    // removes the old double -> long long cast, which was undefined for
+    // values outside the long long range (F14).
     std::string format_double(double d)
     {
-        if (d == static_cast<double>(static_cast<long long>(d)))
-        {
-            return std::to_string(static_cast<long long>(d));
-        }
-        std::ostringstream oss;
-        oss << std::setprecision(17) << d;
-        return oss.str();
+        if (std::isinf(d))
+            return d > 0 ? "inf" : "-inf";
+        char buf[64];
+        auto result = std::to_chars(buf, buf + sizeof(buf), d);
+        return std::string(buf, result.ptr);
     }
 
-    void propagate_to_followers(const std::vector<std::string> &args) { (void)args; }
+    bool checked_mul(long long a, long long b, long long &out) { return !__builtin_mul_overflow(a, b, &out); }
+    bool checked_add(long long a, long long b, long long &out) { return !__builtin_add_overflow(a, b, &out); }
+
+    std::string invalid_expire(const std::string &command)
+    {
+        return "ERR invalid expire time in '" + to_lower(command) + "' command";
+    }
+
+    // Applies an absolute wall-clock deadline to `key` (any type). A
+    // deadline already in the past deletes the key, as in Redis. Returns
+    // false if the key does not exist. Records the canonical form.
+    bool apply_deadline(const std::string &key, long long abs_ms, CommandContext &ctx)
+    {
+        KeyType type = find_key_type(key);
+        if (type == KeyType::None)
+            return false;
+        long long remaining = 0;
+        if (!checked_add(abs_ms, -wall_clock_now_ms(), remaining) || remaining <= 0)
+        {
+            delete_key(key);
+            ctx.log({"DEL", key});
+            return true;
+        }
+        switch (type)
+        {
+        case KeyType::String:
+            g_string_store.pexpire(key, remaining);
+            break;
+        case KeyType::Hash:
+            g_hash_store.pexpire(key, remaining);
+            break;
+        case KeyType::List:
+            g_list_store.pexpire(key, remaining);
+            break;
+        case KeyType::Zset:
+            g_zset_store.pexpire(key, remaining);
+            break;
+        case KeyType::None:
+            break;
+        }
+        ctx.log({"PEXPIREAT", key, std::to_string(abs_ms)});
+        return true;
+    }
 
     // --- Command handlers -------------------------------------------------
 
-    void cmd_ping(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_ping(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
     {
         if (args.size() == 1)
         {
@@ -167,7 +220,7 @@ namespace
         send_wrong_arity(conn, "ping");
     }
 
-    void cmd_echo(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_echo(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
     {
         if (args.size() != 2)
         {
@@ -177,33 +230,14 @@ namespace
         send_bulk(conn, args[1]);
     }
 
-    // SET key value [EX seconds | PX milliseconds] [NX | XX]
+    // SET key value [NX | XX] [EX s | PX ms | EXAT unix-s | PXAT unix-ms | KEEPTTL]
     //
-    // AOF logging (Phase 5): SET self-logs (CommandSpec::self_logs_aof =
-    // true for this command; execute_command() does NOT also log it
-    // generically). This is necessary, not a style choice: NX/XX can make
-    // this handler return without ever calling g_string_store.set() (e.g.
-    // SET ... NX on a key that already exists). If execute_command() had
-    // instead logged the raw args generically after every is_write
-    // handler runs, or if this function queried the store's ttl() after
-    // the fact to decide what to log, either approach would risk logging
-    // a mutation that never happened, or -- worse, in the query-after
-    // case -- attaching a bogus PEXPIREAT derived from some *other*,
-    // pre-existing key's unrelated TTL. Logging happens here, inline,
-    // only once we know a real mutation occurred, using the exact
-    // ex_seconds/px_millis values already parsed above -- not a second,
-    // possibly-inconsistent read of anything.
-    //
-    // EX/PX are relative durations and are never logged verbatim: they are
-    // rewritten into a separate PEXPIREAT entry using an absolute
-    // wall-clock timestamp (wall_clock_now_ms() + the parsed duration), so
-    // AOF replay restores the real remaining TTL rather than restarting
-    // the full original duration at replay time. The stored SET entry
-    // itself has its flags (EX/PX/NX/XX) stripped down to plain
-    // "SET key value" before logging -- replay doesn't need NX/XX once we
-    // already know the write succeeded, and the TTL is carried separately
-    // by the PEXPIREAT entry, not by EX/PX on the logged SET.
-    void cmd_set(ClientConnection &conn, const std::vector<std::string> &args)
+    // Logged as ONE canonical record: "SET key value PXAT <abs-ms>" when it
+    // carries an expiry, "SET key value KEEPTTL" or plain "SET key value"
+    // otherwise. NX/XX are dropped (they were already evaluated). The old
+    // code wrote SET and then a separate PEXPIREAT, two fsyncs and a crash
+    // window in which the key came back without its TTL (F9).
+    void cmd_set(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx)
     {
         if (args.size() < 3)
         {
@@ -214,58 +248,54 @@ namespace
         const std::string &key = args[1];
         const std::string &value = args[2];
 
-        bool has_ex = false, has_px = false, has_nx = false, has_xx = false;
-        long long ex_seconds = 0, px_millis = 0;
+        bool has_nx = false, has_xx = false, keep_ttl = false;
+        std::optional<long long> abs_ms; // absolute wall-clock deadline
 
         for (size_t i = 3; i < args.size(); ++i)
         {
             std::string flag = to_upper(args[i]);
-            if (flag == "EX" || flag == "PX")
+            if (flag == "EX" || flag == "PX" || flag == "EXAT" || flag == "PXAT")
             {
-                if (has_ex || has_px)
+                if (abs_ms.has_value() || keep_ttl || i + 1 >= args.size())
                 {
                     send_error(conn, "ERR syntax error");
                     return;
                 }
-                if (i + 1 >= args.size())
+                long long n = 0;
+                if (!parse_strict_ll(args[i + 1], n))
                 {
-                    send_error(conn, "ERR syntax error");
+                    send_error(conn, kNotInteger);
                     return;
                 }
-                long long parsed = 0;
-                if (!parse_strict_ll(args[i + 1], parsed) || parsed <= 0)
+                bool seconds = flag == "EX" || flag == "EXAT";
+                bool relative = flag == "EX" || flag == "PX";
+                long long ms = 0, abs = 0;
+                if (n <= 0 || (seconds && !checked_mul(n, 1000, ms)) ||
+                    (relative && !checked_add(wall_clock_now_ms(), seconds ? ms : n, abs)))
                 {
-                    send_error(conn, "ERR value is not an integer or out of range");
+                    send_error(conn, invalid_expire("set"));
                     return;
                 }
-                if (flag == "EX")
-                {
-                    has_ex = true;
-                    ex_seconds = parsed;
-                }
-                else
-                {
-                    has_px = true;
-                    px_millis = parsed;
-                }
+                if (!relative)
+                    abs = seconds ? ms : n;
+                abs_ms = abs;
                 ++i;
             }
-            else if (flag == "NX")
+            else if (flag == "KEEPTTL")
             {
-                if (has_xx)
+                if (abs_ms.has_value())
                 {
                     send_error(conn, "ERR syntax error");
                     return;
                 }
+                keep_ttl = true;
+            }
+            else if (flag == "NX" && !has_xx)
+            {
                 has_nx = true;
             }
-            else if (flag == "XX")
+            else if (flag == "XX" && !has_nx)
             {
-                if (has_nx)
-                {
-                    send_error(conn, "ERR syntax error");
-                    return;
-                }
                 has_xx = true;
             }
             else
@@ -282,35 +312,25 @@ namespace
             return;
         }
 
-        std::optional<std::chrono::steady_clock::time_point> expires_at = std::nullopt;
-        if (has_ex)
+        if (keep_ttl)
         {
-            expires_at = std::chrono::steady_clock::now() + std::chrono::seconds(ex_seconds);
+            g_string_store.set_keep_ttl(key, value);
+            ctx.log({"SET", key, value, "KEEPTTL"});
         }
-        else if (has_px)
+        else if (abs_ms.has_value())
         {
-            expires_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(px_millis);
+            g_string_store.set(key, value, expiry::deadline_after_ms(*abs_ms - wall_clock_now_ms()));
+            ctx.log({"SET", key, value, "PXAT", std::to_string(*abs_ms)});
         }
-
-        g_string_store.set(key, value, expires_at);
-
-        // Real mutation confirmed past this point -- safe to log.
-        aof_log({"SET", key, value});
-        if (has_ex)
+        else
         {
-            long long abs_ms = wall_clock_now_ms() + ex_seconds * 1000;
-            aof_log({"PEXPIREAT", key, std::to_string(abs_ms)});
+            g_string_store.set(key, value);
+            ctx.log({"SET", key, value});
         }
-        else if (has_px)
-        {
-            long long abs_ms = wall_clock_now_ms() + px_millis;
-            aof_log({"PEXPIREAT", key, std::to_string(abs_ms)});
-        }
-
         send_simple(conn, "OK");
     }
 
-    void cmd_get(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_get(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
     {
         if (args.size() != 2)
         {
@@ -328,43 +348,26 @@ namespace
         }
     }
 
-    void cmd_del(ClientConnection &conn, const std::vector<std::string> &args)
+    // DEL logs only the keys it actually removed (nothing if none).
+    void cmd_del(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx)
     {
         if (args.size() < 2)
         {
             send_wrong_arity(conn, "del");
             return;
         }
-        long long count = 0;
+        std::vector<std::string> removed = {"DEL"};
         for (size_t i = 1; i < args.size(); ++i)
         {
-            const std::string &key = args[i];
-            switch (find_key_type(key))
-            {
-            case KeyType::String:
-                if (g_string_store.del(key))
-                    ++count;
-                break;
-            case KeyType::Hash:
-                if (g_hash_store.del(key))
-                    ++count;
-                break;
-            case KeyType::List:
-                if (g_list_store.del(key))
-                    ++count;
-                break;
-            case KeyType::Zset:
-                if (g_zset_store.del(key))
-                    ++count;
-                break;
-            case KeyType::None:
-                break;
-            }
+            if (delete_key(args[i]))
+                removed.push_back(args[i]);
         }
-        send_integer(conn, count);
+        if (removed.size() > 1)
+            ctx.log(removed);
+        send_integer(conn, static_cast<long long>(removed.size() - 1));
     }
 
-    void cmd_exists(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_exists(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
     {
         if (args.size() < 2)
         {
@@ -382,198 +385,170 @@ namespace
         send_integer(conn, count);
     }
 
-    // EXPIRE key seconds
-    //
-    // AOF logging (Phase 5): EXPIRE self-logs (CommandSpec::self_logs_aof =
-    // true), same rationale as SET above. EXPIRE's seconds argument is
-    // relative to "now" -- logging it verbatim and replaying it later
-    // would restart the full original duration at replay time instead of
-    // restoring the real remaining TTL. Only logged when expire() actually
-    // returns true (a real key was found and mutated); a false return
-    // (missing key) logs nothing, since nothing happened.
-    void cmd_expire(ClientConnection &conn, const std::vector<std::string> &args)
+    // EXPIRE / PEXPIRE / EXPIREAT / PEXPIREAT all reduce to one absolute
+    // wall-clock deadline in milliseconds, checked for overflow (F4), then
+    // apply_deadline(). Exact to the millisecond (F5): the old PEXPIREAT
+    // floored to whole seconds, so a deadline under 1 s away expired at once.
+    void expire_generic(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx,
+                        long long unit_ms, bool relative)
     {
         if (args.size() != 3)
         {
-            send_wrong_arity(conn, "expire");
+            send_wrong_arity(conn, args[0]);
             return;
         }
-        long long seconds = 0;
-        if (!parse_strict_ll(args[2], seconds))
+        long long n = 0;
+        if (!parse_strict_ll(args[2], n))
         {
-            send_error(conn, "ERR value is not an integer or out of range");
+            send_error(conn, kNotInteger);
             return;
         }
-        const std::string &key = args[1];
-        bool ok = false;
-        switch (find_key_type(key))
+        long long ms = 0, abs = 0;
+        if (!checked_mul(n, unit_ms, ms) || (relative && !checked_add(wall_clock_now_ms(), ms, abs)))
         {
-        case KeyType::String:
-            ok = g_string_store.expire(key, seconds);
-            break;
-        case KeyType::Hash:
-            ok = g_hash_store.expire(key, seconds);
-            break;
-        case KeyType::List:
-            ok = g_list_store.expire(key, seconds);
-            break;
-        case KeyType::Zset:
-            ok = g_zset_store.expire(key, seconds);
-            break;
-        case KeyType::None:
-            ok = false;
-            break;
+            send_error(conn, invalid_expire(args[0]));
+            return;
         }
-
-        if (ok)
-        {
-            long long abs_ms = wall_clock_now_ms() + seconds * 1000;
-            aof_log({"PEXPIREAT", key, std::to_string(abs_ms)});
-        }
-
-        send_integer(conn, ok ? 1 : 0);
+        if (!relative)
+            abs = ms;
+        send_integer(conn, apply_deadline(args[1], abs, ctx) ? 1 : 0);
     }
 
-    // PEXPIREAT key abs_ms
-    //
-    // New this session (Phase 5): sets an absolute expiry timestamp
-    // (milliseconds since the Unix epoch, wall-clock). This is the form
-    // EXPIRE/SET-with-EX/PX get rewritten into before being written to the
-    // AOF (see cmd_set/cmd_expire above), so AOF replay can restore the
-    // real remaining TTL regardless of how much wall-clock time passed
-    // between the original write and replay. Also directly callable by a
-    // client like any other command -- real Redis exposes PEXPIREAT too.
-    //
-    // Internally converts the absolute timestamp to a relative
-    // seconds-from-now value, since every store's expire() only accepts a
-    // relative second count (not changed here -- out of scope for this
-    // task). The conversion floors (truncates toward zero) rather than
-    // rounds, so a key set to expire at a given instant will, after a
-    // ms-to-seconds conversion, expire at or slightly before that instant
-    // -- never after. A timestamp already in the past converts to
-    // seconds <= 0, which the stores already treat as an immediately
-    // (lazily, on next access) expired key -- same documented behavior as
-    // EXPIRE with a non-positive seconds value.
-    //
-    // Always logged verbatim by the generic post-handler path in
-    // execute_command() (self_logs_aof is NOT set for this command) --
-    // unlike EXPIRE, PEXPIREAT's own argument is already absolute-time-safe,
-    // so no rewrite is needed before logging it.
-    void cmd_pexpireat(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_expire(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx)
     {
-        if (args.size() != 3)
-        {
-            send_wrong_arity(conn, "pexpireat");
-            return;
-        }
-        long long abs_ms = 0;
-        if (!parse_strict_ll(args[2], abs_ms))
-        {
-            send_error(conn, "ERR value is not an integer or out of range");
-            return;
-        }
+        expire_generic(conn, args, ctx, 1000, true);
+    }
 
-        long long remaining_ms = abs_ms - wall_clock_now_ms();
-        long long seconds = remaining_ms > 0 ? (remaining_ms / 1000) : 0;
+    void cmd_pexpire(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx)
+    {
+        expire_generic(conn, args, ctx, 1, true);
+    }
 
-        const std::string &key = args[1];
-        bool ok = false;
+    void cmd_expireat(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx)
+    {
+        expire_generic(conn, args, ctx, 1000, false);
+    }
+
+    void cmd_pexpireat(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx)
+    {
+        expire_generic(conn, args, ctx, 1, false);
+    }
+
+    long long ttl_generic(const std::string &key, bool millis)
+    {
         switch (find_key_type(key))
         {
         case KeyType::String:
-            ok = g_string_store.expire(key, seconds);
-            break;
+            return millis ? g_string_store.pttl(key) : g_string_store.ttl(key);
         case KeyType::Hash:
-            ok = g_hash_store.expire(key, seconds);
-            break;
+            return millis ? g_hash_store.pttl(key) : g_hash_store.ttl(key);
         case KeyType::List:
-            ok = g_list_store.expire(key, seconds);
-            break;
+            return millis ? g_list_store.pttl(key) : g_list_store.ttl(key);
         case KeyType::Zset:
-            ok = g_zset_store.expire(key, seconds);
-            break;
+            return millis ? g_zset_store.pttl(key) : g_zset_store.ttl(key);
         case KeyType::None:
-            ok = false;
             break;
         }
-        send_integer(conn, ok ? 1 : 0);
+        return -2;
     }
 
-    void cmd_ttl(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_ttl(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
     {
         if (args.size() != 2)
         {
             send_wrong_arity(conn, "ttl");
             return;
         }
+        send_integer(conn, ttl_generic(args[1], false));
+    }
+
+    void cmd_pttl(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
+    {
+        if (args.size() != 2)
+        {
+            send_wrong_arity(conn, "pttl");
+            return;
+        }
+        send_integer(conn, ttl_generic(args[1], true));
+    }
+
+    void cmd_persist(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx)
+    {
+        if (args.size() != 2)
+        {
+            send_wrong_arity(conn, "persist");
+            return;
+        }
         const std::string &key = args[1];
-        long long result = -2;
+        bool ok = false;
         switch (find_key_type(key))
         {
         case KeyType::String:
-            result = g_string_store.ttl(key);
+            ok = g_string_store.persist(key);
             break;
         case KeyType::Hash:
-            result = g_hash_store.ttl(key);
+            ok = g_hash_store.persist(key);
             break;
         case KeyType::List:
-            result = g_list_store.ttl(key);
+            ok = g_list_store.persist(key);
             break;
         case KeyType::Zset:
-            result = g_zset_store.ttl(key);
+            ok = g_zset_store.persist(key);
             break;
         case KeyType::None:
-            result = -2;
             break;
         }
+        if (ok)
+            ctx.dirty();
+        send_integer(conn, ok ? 1 : 0);
+    }
+
+    void incr_generic(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx,
+                      long long delta)
+    {
+        long long result = 0;
+        std::string error;
+        if (!g_string_store.incr_by(args[1], delta, result, error))
+        {
+            send_error(conn, error);
+            return;
+        }
+        ctx.dirty();
         send_integer(conn, result);
     }
 
-    void cmd_incr(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_incr(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx)
     {
         if (args.size() != 2)
         {
             send_wrong_arity(conn, "incr");
             return;
         }
-        long long result = 0;
-        std::string error;
-        if (!g_string_store.incr_by(args[1], 1, result, error))
-        {
-            send_error(conn, error);
-            return;
-        }
-        send_integer(conn, result);
+        incr_generic(conn, args, ctx, 1);
     }
 
-    void cmd_decr(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_decr(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx)
     {
         if (args.size() != 2)
         {
             send_wrong_arity(conn, "decr");
             return;
         }
-        long long result = 0;
-        std::string error;
-        if (!g_string_store.incr_by(args[1], -1, result, error))
-        {
-            send_error(conn, error);
-            return;
-        }
-        send_integer(conn, result);
+        incr_generic(conn, args, ctx, -1);
     }
 
-    void cmd_append(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_append(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx)
     {
         if (args.size() != 3)
         {
             send_wrong_arity(conn, "append");
             return;
         }
+        ctx.dirty();
         send_integer(conn, static_cast<long long>(g_string_store.append(args[1], args[2])));
     }
 
-    void cmd_strlen(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_strlen(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
     {
         if (args.size() != 2)
         {
@@ -583,9 +558,9 @@ namespace
         send_integer(conn, static_cast<long long>(g_string_store.strlen_of(args[1])));
     }
 
-    // --- Phase 4: hash command handlers ------------------------------------
+    // --- Hash commands ----------------------------------------------------------
 
-    void cmd_hset(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_hset(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx)
     {
         if (args.size() < 4 || (args.size() - 2) % 2 != 0)
         {
@@ -602,10 +577,11 @@ namespace
                 ++new_fields;
             }
         }
+        ctx.dirty();
         send_integer(conn, new_fields);
     }
 
-    void cmd_hget(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_hget(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
     {
         if (args.size() != 3)
         {
@@ -623,7 +599,7 @@ namespace
         }
     }
 
-    void cmd_hdel(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_hdel(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx)
     {
         if (args.size() < 3)
         {
@@ -631,10 +607,13 @@ namespace
             return;
         }
         std::vector<std::string> fields(args.begin() + 2, args.end());
-        send_integer(conn, static_cast<long long>(g_hash_store.hdel(args[1], fields)));
+        size_t removed = g_hash_store.hdel(args[1], fields);
+        if (removed > 0)
+            ctx.dirty();
+        send_integer(conn, static_cast<long long>(removed));
     }
 
-    void cmd_hgetall(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_hgetall(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
     {
         if (args.size() != 2)
         {
@@ -644,7 +623,7 @@ namespace
         send_array(conn, g_hash_store.hgetall(args[1]));
     }
 
-    void cmd_hexists(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_hexists(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
     {
         if (args.size() != 3)
         {
@@ -654,9 +633,9 @@ namespace
         send_integer(conn, g_hash_store.hexists(args[1], args[2]) ? 1 : 0);
     }
 
-    // --- Phase 4: list command handlers ------------------------------------
+    // --- List commands ----------------------------------------------------------
 
-    void cmd_lpush(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_lpush(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx)
     {
         if (args.size() < 3)
         {
@@ -664,10 +643,11 @@ namespace
             return;
         }
         std::vector<std::string> values(args.begin() + 2, args.end());
+        ctx.dirty();
         send_integer(conn, g_list_store.lpush(args[1], values));
     }
 
-    void cmd_rpush(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_rpush(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx)
     {
         if (args.size() < 3)
         {
@@ -675,45 +655,50 @@ namespace
             return;
         }
         std::vector<std::string> values(args.begin() + 2, args.end());
+        ctx.dirty();
         send_integer(conn, g_list_store.rpush(args[1], values));
     }
 
-    void cmd_lpop(ClientConnection &conn, const std::vector<std::string> &args)
+    // LPOP/RPOP key [count]. Logged only if something was popped, with the
+    // count actually popped.
+    void pop_generic(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx, bool left)
     {
+        const char *name = left ? "lpop" : "rpop";
+        if (args.size() != 2 && args.size() != 3)
+        {
+            send_wrong_arity(conn, name);
+            return;
+        }
+        long long count = 1;
+        if (args.size() == 3)
+        {
+            if (!parse_strict_ll(args[2], count))
+            {
+                send_error(conn, kNotInteger);
+                return;
+            }
+            if (count < 0)
+            {
+                send_error(conn, "ERR value is out of range, must be positive");
+                return;
+            }
+        }
+        auto result = left ? g_list_store.lpop(args[1], count) : g_list_store.rpop(args[1], count);
+        if (result.has_value() && !result->empty())
+        {
+            if (args.size() == 2)
+                ctx.dirty();
+            else
+                ctx.log({left ? "LPOP" : "RPOP", args[1], std::to_string(result->size())});
+        }
         if (args.size() == 2)
         {
-            auto result = g_list_store.lpop(args[1], 1);
             if (!result.has_value() || result->empty())
-            {
                 send_null_bulk(conn);
-            }
             else
-            {
                 send_bulk(conn, (*result)[0]);
-            }
-            return;
         }
-
-        if (args.size() != 3)
-        {
-            send_wrong_arity(conn, "lpop");
-            return;
-        }
-
-        long long count = 0;
-        if (!parse_strict_ll(args[2], count))
-        {
-            send_error(conn, "ERR value is not an integer or out of range");
-            return;
-        }
-        if (count < 0)
-        {
-            send_error(conn, "ERR value is out of range, must be positive");
-            return;
-        }
-
-        auto result = g_list_store.lpop(args[1], count);
-        if (!result.has_value())
+        else if (!result.has_value())
         {
             send_null_array(conn);
         }
@@ -723,52 +708,17 @@ namespace
         }
     }
 
-    void cmd_rpop(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_lpop(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx)
     {
-        if (args.size() == 2)
-        {
-            auto result = g_list_store.rpop(args[1], 1);
-            if (!result.has_value() || result->empty())
-            {
-                send_null_bulk(conn);
-            }
-            else
-            {
-                send_bulk(conn, (*result)[0]);
-            }
-            return;
-        }
-
-        if (args.size() != 3)
-        {
-            send_wrong_arity(conn, "rpop");
-            return;
-        }
-
-        long long count = 0;
-        if (!parse_strict_ll(args[2], count))
-        {
-            send_error(conn, "ERR value is not an integer or out of range");
-            return;
-        }
-        if (count < 0)
-        {
-            send_error(conn, "ERR value is out of range, must be positive");
-            return;
-        }
-
-        auto result = g_list_store.rpop(args[1], count);
-        if (!result.has_value())
-        {
-            send_null_array(conn);
-        }
-        else
-        {
-            send_array(conn, *result);
-        }
+        pop_generic(conn, args, ctx, true);
     }
 
-    void cmd_lrange(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_rpop(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx)
+    {
+        pop_generic(conn, args, ctx, false);
+    }
+
+    void cmd_lrange(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
     {
         if (args.size() != 4)
         {
@@ -778,13 +728,13 @@ namespace
         long long start = 0, stop = 0;
         if (!parse_strict_ll(args[2], start) || !parse_strict_ll(args[3], stop))
         {
-            send_error(conn, "ERR value is not an integer or out of range");
+            send_error(conn, kNotInteger);
             return;
         }
         send_array(conn, g_list_store.lrange(args[1], start, stop));
     }
 
-    void cmd_llen(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_llen(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
     {
         if (args.size() != 2)
         {
@@ -794,9 +744,9 @@ namespace
         send_integer(conn, g_list_store.llen(args[1]));
     }
 
-    // --- Phase 4: zset command handlers -------------------------------------
+    // --- Sorted set commands --------------------------------------------------------
 
-    void cmd_zadd(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_zadd(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx)
     {
         if (args.size() < 4 || (args.size() - 2) % 2 != 0)
         {
@@ -808,17 +758,21 @@ namespace
         for (size_t i = 2; i < args.size(); i += 2)
         {
             double score = 0.0;
-            if (!parse_strict_double(args[i], score))
+            if (!parse_score(args[i], score))
             {
-                send_error(conn, "ERR value is not a valid float");
+                send_error(conn, kNotFloat);
                 return;
             }
             pairs.emplace_back(score, args[i + 1]);
         }
-        send_integer(conn, g_zset_store.zadd(args[1], pairs));
+        long long changed = 0;
+        long long added = g_zset_store.zadd(args[1], pairs, &changed);
+        if (changed > 0)
+            ctx.dirty();
+        send_integer(conn, added);
     }
 
-    void cmd_zscore(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_zscore(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
     {
         if (args.size() != 3)
         {
@@ -834,7 +788,7 @@ namespace
         send_bulk(conn, format_double(*score));
     }
 
-    void cmd_zrank(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_zrank(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
     {
         if (args.size() != 3)
         {
@@ -850,7 +804,7 @@ namespace
         send_integer(conn, *rank);
     }
 
-    void cmd_zincrby(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_zincrby(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx)
     {
         if (args.size() != 4)
         {
@@ -858,16 +812,22 @@ namespace
             return;
         }
         double increment = 0.0;
-        if (!parse_strict_double(args[2], increment))
+        if (!parse_score(args[2], increment))
         {
-            send_error(conn, "ERR value is not a valid float");
+            send_error(conn, kNotFloat);
             return;
         }
-        double new_score = g_zset_store.zincrby(args[1], increment, args[3]);
-        send_bulk(conn, format_double(new_score));
+        auto new_score = g_zset_store.zincrby(args[1], increment, args[3]);
+        if (!new_score.has_value())
+        {
+            send_error(conn, "ERR resulting score is not a number (NaN)");
+            return;
+        }
+        ctx.dirty();
+        send_bulk(conn, format_double(*new_score));
     }
 
-    void cmd_zrange(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_zrange(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
     {
         if (args.size() != 4 && args.size() != 5)
         {
@@ -887,7 +847,7 @@ namespace
         long long start = 0, stop = 0;
         if (!parse_strict_ll(args[2], start) || !parse_strict_ll(args[3], stop))
         {
-            send_error(conn, "ERR value is not an integer or out of range");
+            send_error(conn, kNotInteger);
             return;
         }
 
@@ -905,7 +865,7 @@ namespace
         send_array(conn, reply);
     }
 
-    void cmd_zrem(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_zrem(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx)
     {
         if (args.size() < 3)
         {
@@ -913,11 +873,14 @@ namespace
             return;
         }
         std::vector<std::string> members(args.begin() + 2, args.end());
-        send_integer(conn, g_zset_store.zrem(args[1], members));
+        long long removed = g_zset_store.zrem(args[1], members);
+        if (removed > 0)
+            ctx.dirty();
+        send_integer(conn, removed);
     }
 
     // TYPE key
-    void cmd_type(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_type(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
     {
         if (args.size() != 2)
         {
@@ -944,10 +907,12 @@ namespace
         }
     }
 
+    // --- Persistence and introspection ------------------------------------------
+
     // SAVE -- synchronous snapshot. Blocks the event loop until the
     // snapshot is durable (BGSAVE exists precisely to avoid that). The
     // ordering that makes it crash-safe lives in persistence.cpp.
-    void cmd_save(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_save(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
     {
         if (args.size() != 1)
         {
@@ -965,7 +930,7 @@ namespace
 
     // BGSAVE -- forks a child that writes the snapshot while the parent
     // keeps serving. Refused while another background save is running.
-    void cmd_bgsave(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_bgsave(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
     {
         if (args.size() != 1)
         {
@@ -982,7 +947,7 @@ namespace
     }
 
     // LASTSAVE -- unix time of the last successful SAVE/BGSAVE.
-    void cmd_lastsave(ClientConnection &conn, const std::vector<std::string> &args)
+    void cmd_lastsave(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
     {
         if (args.size() != 1)
         {
@@ -993,8 +958,8 @@ namespace
     }
 
     // INFO [section] -- "key:value" lines grouped under "# Section" headers,
-    // the same text format redis-cli and client libraries expect.
-    void cmd_info(ClientConnection &conn, const std::vector<std::string> &args)
+    // the text format redis-cli and client libraries expect.
+    void cmd_info(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
     {
         if (args.size() > 2)
         {
@@ -1051,13 +1016,17 @@ namespace
         static const std::unordered_map<std::string, CommandSpec> table = {
             {"PING", {cmd_ping, false}},
             {"ECHO", {cmd_echo, false}},
-            {"SET", {cmd_set, true, true}},
+            {"SET", {cmd_set, true}},
             {"GET", {cmd_get, false}},
             {"DEL", {cmd_del, true}},
             {"EXISTS", {cmd_exists, false}},
-            {"EXPIRE", {cmd_expire, true, true}},
+            {"EXPIRE", {cmd_expire, true}},
+            {"PEXPIRE", {cmd_pexpire, true}},
+            {"EXPIREAT", {cmd_expireat, true}},
             {"PEXPIREAT", {cmd_pexpireat, true}},
             {"TTL", {cmd_ttl, false}},
+            {"PTTL", {cmd_pttl, false}},
+            {"PERSIST", {cmd_persist, true}},
             {"TYPE", {cmd_type, false}},
             {"SAVE", {cmd_save, false}},
             {"BGSAVE", {cmd_bgsave, false}},
@@ -1090,6 +1059,30 @@ namespace
 
 } // namespace
 
+void set_write_observer(WriteObserver observer)
+{
+    g_write_observer = std::move(observer);
+}
+
+void record_write(const std::vector<std::string> &argv)
+{
+    if (aof_is_replaying())
+        return; // replaying our own log: already durable, nothing to count
+    aof_log(argv);
+    persistence_note_write();
+    if (g_write_observer)
+        g_write_observer(argv);
+}
+
+std::vector<std::string> command_names()
+{
+    std::vector<std::string> names;
+    for (const auto &kv : command_table())
+        names.push_back(kv.first);
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
 void execute_command(ClientConnection &conn, const std::vector<std::string> &args)
 {
     if (args.empty())
@@ -1107,15 +1100,15 @@ void execute_command(ClientConnection &conn, const std::vector<std::string> &arg
         return;
     }
 
-    it->second.handler(conn, args);
+    CommandContext ctx;
+    it->second.handler(conn, args, ctx);
 
-    if (it->second.is_write)
+    if (ctx.mutated)
     {
-        if (!it->second.self_logs_aof)
-        {
-            aof_log(args);
-        }
-        persistence_note_write();
-        propagate_to_followers(args);
+        if (ctx.records.empty())
+            record_write(args);
+        else
+            for (const auto &record : ctx.records)
+                record_write(record);
     }
 }
