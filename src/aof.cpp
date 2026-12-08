@@ -2,129 +2,363 @@
 #include "command_dispatch.h"
 #include "resp_parser.h"
 
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace
 {
-    const char *const kAofPath = "respstore.aof";
+    const char *const kSegmentPrefix = "respstore.aof.";
+    // The single-file AOF written by versions before segmentation. Migrated
+    // to segment 1 on first startup (see migrate_legacy_aof).
+    const char *const kLegacyAofPath = "respstore.aof";
+
     int g_aof_fd = -1;
+    uint64_t g_current_seq = 0;
+    uint64_t g_current_size = 0;
     bool g_replaying = false;
+    bool g_dirty_since_fsync = false;
+    bool g_load_truncated = true;
+    AofFsyncPolicy g_policy = AofFsyncPolicy::Always;
+
+    bool parse_segment_name(const char *name, uint64_t &seq)
+    {
+        size_t plen = std::strlen(kSegmentPrefix);
+        if (std::strncmp(name, kSegmentPrefix, plen) != 0)
+            return false;
+        const char *digits = name + plen;
+        if (*digits == '\0')
+            return false;
+        uint64_t v = 0;
+        for (const char *p = digits; *p; ++p)
+        {
+            if (*p < '0' || *p > '9')
+                return false;
+            v = v * 10 + static_cast<uint64_t>(*p - '0');
+        }
+        seq = v;
+        return v > 0;
+    }
+
+    bool open_segment(uint64_t seq, std::string &err)
+    {
+        std::string name = aof_segment_name(seq);
+        int fd = open(name.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        if (fd < 0)
+        {
+            err = "could not open AOF segment '" + name + "': " + std::strerror(errno);
+            return false;
+        }
+        struct stat st;
+        g_current_size = (fstat(fd, &st) == 0) ? static_cast<uint64_t>(st.st_size) : 0;
+        g_aof_fd = fd;
+        g_current_seq = seq;
+        // The new file's directory entry must be durable too, otherwise a
+        // power loss could lose the whole segment even though every write
+        // inside it was fsynced.
+        fsync_directory(".");
+        return true;
+    }
+
+    // Upgrade path from the pre-segmentation layout: the old single
+    // respstore.aof only ever held writes made after the last snapshot, which
+    // is exactly what an uncovered segment 1 means.
+    bool migrate_legacy_aof(std::string &err)
+    {
+        struct stat st;
+        if (stat(kLegacyAofPath, &st) != 0)
+            return true;
+        if (!aof_list_segments().empty())
+        {
+            err = std::string("both legacy '") + kLegacyAofPath +
+                  "' and segmented AOF files exist; refusing to guess which is current";
+            return false;
+        }
+        std::string target = aof_segment_name(1);
+        if (rename(kLegacyAofPath, target.c_str()) != 0)
+        {
+            err = std::string("could not migrate legacy AOF: ") + std::strerror(errno);
+            return false;
+        }
+        fsync_directory(".");
+        std::fprintf(stderr, "NOTICE: migrated legacy %s to %s\n", kLegacyAofPath, target.c_str());
+        return true;
+    }
+
+    // Replays one segment. `is_last` enables torn-tail recovery.
+    bool replay_segment(uint64_t seq, bool is_last, std::string &err)
+    {
+        std::string name = aof_segment_name(seq);
+        FILE *f = std::fopen(name.c_str(), "rb");
+        if (f == nullptr)
+        {
+            err = "could not open AOF segment '" + name + "' for replay: " + std::strerror(errno);
+            return false;
+        }
+
+        // Throwaway connection: replies go into its write_buffer and are
+        // discarded after each command.
+        ClientConnection replay_conn;
+        uint64_t bytes_fed = 0;
+        uint64_t commands = 0;
+        char buf[65536];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0)
+        {
+            replay_conn.read_buffer.append(buf, n);
+            bytes_fed += n;
+            while (true)
+            {
+                ParseOutcome outcome = try_parse_one_command(replay_conn);
+                if (outcome.result == ParseResult::Incomplete)
+                    break;
+                if (outcome.result == ParseResult::ProtocolError)
+                {
+                    std::fclose(f);
+                    uint64_t at = bytes_fed - replay_conn.read_buffer.size();
+                    err = "AOF segment '" + name + "' is corrupted at byte " + std::to_string(at) +
+                          " (" + outcome.error_message + ")";
+                    return false;
+                }
+                execute_command(replay_conn, outcome.command);
+                replay_conn.write_buffer.clear();
+                ++commands;
+            }
+        }
+        std::fclose(f);
+
+        if (!replay_conn.read_buffer.empty())
+        {
+            uint64_t good = bytes_fed - replay_conn.read_buffer.size();
+            if (!is_last)
+            {
+                err = "AOF segment '" + name + "' ends with an incomplete command at byte " +
+                      std::to_string(good) + ", but it is not the newest segment (corruption, not a torn write)";
+                return false;
+            }
+            if (!g_load_truncated)
+            {
+                err = "AOF segment '" + name + "' ends with an incomplete command at byte " +
+                      std::to_string(good) + " (start with --aof-load-truncated yes to discard it)";
+                return false;
+            }
+            if (truncate(name.c_str(), static_cast<off_t>(good)) != 0)
+            {
+                err = "could not truncate torn AOF tail in '" + name + "': " + std::strerror(errno);
+                return false;
+            }
+            int fd = open(name.c_str(), O_WRONLY);
+            if (fd >= 0)
+            {
+                fsync(fd);
+                close(fd);
+            }
+            std::fprintf(stderr,
+                         "WARNING: AOF segment '%s' ended with an incomplete command (a write torn by a "
+                         "crash). Discarded the last %zu bytes; %" PRIu64 " complete commands were kept.\n",
+                         name.c_str(), replay_conn.read_buffer.size(), commands);
+        }
+        return true;
+    }
+} // namespace
+
+void aof_set_fsync_policy(AofFsyncPolicy policy) { g_policy = policy; }
+AofFsyncPolicy aof_fsync_policy() { return g_policy; }
+void aof_set_load_truncated(bool allow) { g_load_truncated = allow; }
+bool aof_is_replaying() { return g_replaying; }
+uint64_t aof_current_seq() { return g_current_seq; }
+uint64_t aof_current_size() { return g_current_size; }
+
+std::string aof_segment_name(uint64_t seq)
+{
+    char name[64];
+    std::snprintf(name, sizeof(name), "%s%06" PRIu64, kSegmentPrefix, seq);
+    return name;
 }
 
-void aof_init()
+std::vector<uint64_t> aof_list_segments()
 {
-    g_aof_fd = open(kAofPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
-    if (g_aof_fd < 0)
+    std::vector<uint64_t> out;
+    DIR *d = opendir(".");
+    if (d == nullptr)
+        return out;
+    while (dirent *e = readdir(d))
     {
-        std::fprintf(stderr, "FATAL: could not open AOF file '%s' for writing\n", kAofPath);
-        std::exit(1);
+        uint64_t seq = 0;
+        if (parse_segment_name(e->d_name, seq))
+            out.push_back(seq);
     }
+    closedir(d);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+bool aof_startup(uint64_t covered_seq, std::string &err)
+{
+    if (!migrate_legacy_aof(err))
+        return false;
+
+    std::vector<uint64_t> segments = aof_list_segments();
+    uint64_t max_seq = covered_seq;
+    std::vector<uint64_t> to_replay;
+    int stale = 0;
+    for (uint64_t seq : segments)
+    {
+        max_seq = std::max(max_seq, seq);
+        if (seq <= covered_seq)
+        {
+            // Already inside the snapshot: a crash happened after the
+            // snapshot was renamed into place but before these were deleted.
+            std::remove(aof_segment_name(seq).c_str());
+            ++stale;
+        }
+        else
+        {
+            to_replay.push_back(seq);
+        }
+    }
+    if (stale > 0)
+    {
+        fsync_directory(".");
+        std::fprintf(stderr, "NOTICE: removed %d AOF segment(s) already covered by the snapshot (seq <= %" PRIu64 ")\n",
+                     stale, covered_seq);
+    }
+
+    g_replaying = true;
+    auto t0 = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < to_replay.size(); ++i)
+    {
+        if (!replay_segment(to_replay[i], i + 1 == to_replay.size(), err))
+        {
+            g_replaying = false;
+            return false;
+        }
+    }
+    g_replaying = false;
+    if (!to_replay.empty())
+    {
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("replayed %zu AOF segment(s) in %.1f ms\n", to_replay.size(), ms);
+    }
+
+    // Always start a fresh segment rather than appending to the last one:
+    // the last one may just have had a torn tail cut off, and a fresh file
+    // keeps "one segment per process lifetime between rotations" simple.
+    return open_segment(max_seq + 1, err);
 }
 
 void aof_log(const std::vector<std::string> &args)
 {
-    if (g_replaying)
+    if (g_replaying || g_aof_fd < 0)
     {
-        // Currently replaying this same file back through execute_command
-        // at startup -- must not write back into it mid-read.
-        return;
-    }
-    if (g_aof_fd < 0)
-    {
-        // aof_init() was never called in this process. Deliberately a
-        // silent no-op, not a fatal error: every existing unit test binary
-        // (test_datastore, test_hash_store, test_server, and friends)
-        // calls execute_command() -- and therefore SET/EXPIRE, and
-        // therefore this function -- directly, without ever calling
-        // aof_init(), since they predate AOF and were never meant to touch
-        // the filesystem. Only main.cpp (the real server) calls aof_init()
-        // at startup. Treating "not initialized" as "AOF disabled" keeps
-        // every existing test passing unmodified and avoids test runs
-        // silently creating/writing a respstore.aof file as a side effect.
+        // Replaying: must not write back into the log being read.
+        // Not open: unit tests call execute_command() without any
+        // persistence; treating that as "AOF disabled" keeps them from
+        // touching the filesystem.
         return;
     }
 
     std::string entry = encode_resp_array(args);
-    ssize_t written = write(g_aof_fd, entry.data(), entry.size());
-    if (written < 0 || static_cast<size_t>(written) != entry.size())
+    size_t off = 0;
+    while (off < entry.size())
     {
-        std::fprintf(stderr, "FATAL: short write or error writing to AOF file\n");
-        std::exit(1);
-    }
-    if (fsync(g_aof_fd) != 0)
-    {
-        std::fprintf(stderr, "FATAL: fsync failed on AOF file\n");
-        std::exit(1);
-    }
-}
-
-void aof_replay()
-{
-    FILE *f = std::fopen(kAofPath, "rb");
-    if (f == nullptr)
-    {
-        // No AOF file yet -- fresh server, nothing to replay.
-        return;
-    }
-
-    g_replaying = true;
-
-    // Throwaway connection: replies get written into write_buffer by
-    // execute_command() same as for a real client, but there is no socket
-    // to flush them to during replay, so they're just discarded after
-    // each command.
-    ClientConnection replay_conn;
-
-    char buf[4096];
-    size_t n;
-    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0)
-    {
-        replay_conn.read_buffer.append(buf, n);
-
-        while (true)
+        ssize_t written = write(g_aof_fd, entry.data() + off, entry.size() - off);
+        if (written < 0)
         {
-            ParseOutcome outcome = try_parse_one_command(replay_conn);
-            if (outcome.result == ParseResult::Incomplete)
-            {
-                break; // need more bytes from the file
-            }
-            if (outcome.result == ParseResult::ProtocolError)
-            {
-                std::fprintf(stderr,
-                             "FATAL: AOF file is corrupted (protocol error during replay): %s\n",
-                             outcome.error_message.c_str());
-                std::exit(1);
-            }
-            execute_command(replay_conn, outcome.command);
-            replay_conn.write_buffer.clear();
+            if (errno == EINTR)
+                continue;
+            std::fprintf(stderr, "FATAL: error writing to AOF: %s\n", std::strerror(errno));
+            std::exit(1);
+        }
+        off += static_cast<size_t>(written);
+    }
+    g_current_size += entry.size();
+
+    if (g_policy == AofFsyncPolicy::Always)
+    {
+        if (fdatasync(g_aof_fd) != 0)
+        {
+            std::fprintf(stderr, "FATAL: fsync failed on AOF: %s\n", std::strerror(errno));
+            std::exit(1);
         }
     }
-
-    if (!replay_conn.read_buffer.empty())
+    else
     {
-        std::fprintf(stderr, "FATAL: AOF file ends with an incomplete command (truncated)\n");
-        std::exit(1);
+        g_dirty_since_fsync = true;
     }
-
-    std::fclose(f);
-    g_replaying = false;
 }
 
-void aof_truncate()
+uint64_t aof_rotate()
 {
     if (g_aof_fd < 0)
+        return 0;
+    uint64_t closed = g_current_seq;
+    if (fsync(g_aof_fd) != 0)
     {
-        // Mirrors aof_log()'s treatment of "not initialized" -- see that
-        // function's comment for the full rationale (unit tests never
-        // call aof_init(), so this must stay a no-op for them too).
-        return;
-    }
-    if (ftruncate(g_aof_fd, 0) != 0)
-    {
-        std::fprintf(stderr, "FATAL: ftruncate failed on AOF file\n");
+        std::fprintf(stderr, "FATAL: fsync failed on AOF during rotation: %s\n", std::strerror(errno));
         std::exit(1);
     }
+    close(g_aof_fd);
+    g_aof_fd = -1;
+    g_dirty_since_fsync = false;
+    std::string err;
+    if (!open_segment(closed + 1, err))
+    {
+        std::fprintf(stderr, "FATAL: %s\n", err.c_str());
+        std::exit(1);
+    }
+    return closed;
+}
+
+int aof_delete_segments_upto(uint64_t covered_seq)
+{
+    int removed = 0;
+    for (uint64_t seq : aof_list_segments())
+    {
+        if (seq <= covered_seq && seq != g_current_seq)
+        {
+            if (std::remove(aof_segment_name(seq).c_str()) == 0)
+                ++removed;
+        }
+    }
+    if (removed > 0)
+        fsync_directory(".");
+    return removed;
+}
+
+void aof_periodic_fsync()
+{
+    if (g_aof_fd >= 0 && g_dirty_since_fsync && g_policy == AofFsyncPolicy::EverySec)
+    {
+        fdatasync(g_aof_fd);
+        g_dirty_since_fsync = false;
+    }
+}
+
+void aof_close()
+{
+    if (g_aof_fd >= 0)
+    {
+        fsync(g_aof_fd);
+        close(g_aof_fd);
+        g_aof_fd = -1;
+    }
+}
+
+bool fsync_directory(const char *path)
+{
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    bool ok = fsync(fd) == 0;
+    close(fd);
+    return ok;
 }

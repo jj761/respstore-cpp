@@ -46,11 +46,6 @@ public:
     // write through them.
     void close_fds_for_fork_child();
 
-    // Records the pid of a just-forked BGSAVE child so handle_timer_tick()
-    // can poll for its completion via non-blocking waitpid(). Set by
-    // cmd_bgsave in the parent, immediately after fork().
-    void set_bgsave_child_pid(pid_t pid) { bgsave_child_pid_ = pid; }
-
     size_t client_count() const { return clients_.size(); }
 
     // Output-buffer limits (WP1). Past the soft limit the server stops
@@ -92,7 +87,6 @@ private:
     int timer_fd_ = -1;
     int epoll_fd_ = -1;
     long timer_tick_count_ = 0;
-    pid_t bgsave_child_pid_ = -1;
 
     std::unordered_map<int, ClientConnection> clients_;
 };

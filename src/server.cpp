@@ -1,5 +1,7 @@
 #include "server.h"
+#include "aof.h"
 #include "command_dispatch.h"
+#include "persistence.h"
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -470,20 +472,12 @@ void Server::handle_timer_tick()
     timer_tick_count_ += static_cast<long>(expirations);
     active_expire_cycle();
 
-    // New (Phase 5, RDB): poll for a still-running BGSAVE child's
-    // completion. Non-blocking (WNOHANG) -- this runs on every timer tick
-    // (every 100ms), so it must never block the event loop waiting on the
-    // child. bgsave_child_pid_ == -1 means no BGSAVE is in flight, the
-    // common case, so this is a cheap no-op check most ticks.
-    if (bgsave_child_pid_ > 0)
-    {
-        int status = 0;
-        pid_t result = waitpid(bgsave_child_pid_, &status, WNOHANG);
-        if (result == bgsave_child_pid_)
-        {
-            bgsave_child_pid_ = -1;
-        }
-    }
+    // Reap a finished BGSAVE child (non-blocking) and apply its result.
+    persistence_poll_child();
+
+    // appendfsync everysec: once per second (every 10 ticks of 100ms).
+    if (timer_tick_count_ % 10 == 0)
+        aof_periodic_fsync();
 }
 
 void Server::active_expire_cycle()

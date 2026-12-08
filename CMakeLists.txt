@@ -26,6 +26,7 @@ add_library(respstore_core
     src/command_dispatch.cpp
     src/aof.cpp
     src/rdb.cpp
+    src/persistence.cpp
     src/datastore/string_store.cpp
     src/datastore/hash_store.cpp
     src/datastore/list_store.cpp
@@ -72,3 +73,5 @@ endfunction()
 
 respstore_integration_test(integration_basic)
 respstore_integration_test(integration_network)
+respstore_integration_test(integration_persistence)
+respstore_integration_test(crash_recovery)

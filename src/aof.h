@@ -1,68 +1,93 @@
 #pragma once
 
-#include <vector>
+#include <cstdint>
 #include <string>
+#include <vector>
 
 // ---------------------------------------------------------------------------
-// AOF (Append-Only File) persistence -- Phase 5.
+// AOF (Append-Only File) persistence, segmented (WP2).
 //
-// Always-on, hardcoded filename ("respstore.aof" in the process's current
-// working directory) -- no config flag to disable it, per project decision.
-// Fsync policy is "always": every logged write is fsync'd to disk before
-// aof_log() returns (matches real Redis's appendfsync=always). Safest,
-// slowest option -- no acknowledged write can be lost, but every write
-// command pays a full fsync() round-trip.
+// The log is a series of segment files in the data directory:
 //
-// Log format: each write command is stored as its own RESP-encoded array
-// (via encode_resp_array from resp_parser.h), i.e. the exact wire bytes a
-// client would have sent -- reusing existing serialization rather than
-// inventing a second format, per the plan's own note in resp_parser.h.
+//   respstore.aof.000001, respstore.aof.000002, ...
 //
-// Relative-time commands (SET ... EX/PX, EXPIRE) are never logged verbatim:
-// cmd_set/cmd_expire in command_dispatch.cpp rewrite them into an absolute
-// wall-clock PEXPIREAT entry before calling aof_log(), so replay restores
-// the real remaining TTL rather than resetting it to the original full
-// duration. See those handlers' comments for why a post-hoc query approach
-// (checking the store's ttl() after the handler runs) would be wrong --
-// a handler can return without mutating anything (e.g. SET...NX failing
-// its check), and querying ttl() afterward in that case would read an
-// unrelated pre-existing key's TTL, not "nothing happened."
+// Writes are appended to exactly one open segment, the one with the highest
+// sequence number. aof_rotate() closes it and opens the next one; the
+// sequence number of the segment just closed is what a snapshot "covers"
+// (see rdb.h): every write in segments <= covered is inside that snapshot,
+// every write in segments > covered is not. That single number is what
+// makes recovery exactly-once without ever truncating a live file (the
+// cause of the old BGSAVE data-loss bug, F1).
+//
+// Log format: each write command is stored as its own RESP-encoded array,
+// i.e. the exact wire bytes a client would have sent, so replay reuses the
+// normal parser and execute_command() instead of a second code path.
+//
+// fsync policy (see aof_set_fsync_policy): "always" (default) fsyncs every
+// record before the command is acknowledged, so no acknowledged write can be
+// lost; "everysec" fsyncs from the timer once per second; "no" leaves it to
+// the OS.
 // ---------------------------------------------------------------------------
 
-// Opens (creating if necessary) the AOF file for appending. Call once at
-// startup, before any writes occur and before aof_replay(). Fatal
-// (fprintf + exit) if the file can't be opened -- a server that's supposed
-// to persist writes shouldn't silently run as if it could.
-void aof_init();
+enum class AofFsyncPolicy
+{
+    Always,
+    EverySec,
+    No
+};
 
-// Appends one write command to the AOF file in RESP wire format, then
-// fsyncs. Silent no-op if aof_init() was never called for this process
-// (treated as "AOF disabled", not an error -- see aof.cpp; this is what
-// lets every existing unit test call execute_command()/SET/EXPIRE without
-// touching the filesystem, since only main.cpp calls aof_init()). Also a
-// silent no-op while a replay is in progress (see aof_replay()), to avoid
-// writing back into the same file currently being read.
+void aof_set_fsync_policy(AofFsyncPolicy policy);
+AofFsyncPolicy aof_fsync_policy();
+
+// If true (default), a torn final record in the LAST segment (an incomplete
+// command left by a crash or power loss mid-write) is truncated away with a
+// loud warning at startup. If false, it is fatal. A torn record in any other
+// segment, or a protocol error anywhere, is always fatal.
+void aof_set_load_truncated(bool allow);
+
+// File name of segment `seq` (relative to the data directory).
+std::string aof_segment_name(uint64_t seq);
+
+// Sorted ascending list of the segment sequence numbers present on disk.
+std::vector<uint64_t> aof_list_segments();
+
+// Startup recovery. Deletes segments with seq <= covered_seq (already in the
+// snapshot that was just loaded), replays the remaining ones in order with
+// logging suppressed, then opens segment max(existing, covered_seq) + 1 for
+// new writes. Returns false with a message in err on any fatal problem.
+bool aof_startup(uint64_t covered_seq, std::string &err);
+
+// Appends one write command (RESP-encoded) to the open segment. A silent
+// no-op if no segment is open (unit tests never call aof_startup(), so
+// execute_command() works there without touching the filesystem), and
+// while replaying. Fatal (exit) if the write or fsync fails: the server must
+// not acknowledge a write it could not make durable.
 void aof_log(const std::vector<std::string> &args);
 
-// Replays the AOF file from the beginning: parses each stored command and
-// invokes execute_command() for each one, reusing all existing dispatch
-// logic (including cross-store EXISTS/DEL/EXPIRE/TTL routing) rather than
-// duplicating it. Call once at startup, after aof_init() and before the
-// server starts accepting client connections. No-op if the file doesn't
-// exist yet (fresh server) or is empty. Fatal if the file is corrupted
-// (a protocol error mid-parse, or a truncated trailing command) --
-// deliberately not silently skipped, since that could hide real
-// corruption.
-void aof_replay();
+// True while aof_startup() is replaying segments.
+bool aof_is_replaying();
 
-// Truncates the AOF file to zero length, in place, via the same fd
-// aof_log() writes through (no separate open()). Called after a
-// successful rdb_save() -- SAVE and BGSAVE's child both call this right
-// after rdb_save() returns, since the fresh snapshot now supersedes every
-// write the AOF had recorded; replaying a stale AOF on top of that
-// snapshot at next startup would be redundant at best. Silent no-op if
-// aof_init() was never called, mirroring aof_log()'s existing
-// "not initialized = disabled" convention -- so this stays safe to call
-// from anywhere rdb_save() is called, including future test code that
-// doesn't call aof_init().
-void aof_truncate();
+// fsyncs the open segment and closes it, opens the next one, fsyncs the
+// directory, and returns the sequence number of the segment just closed.
+// Returns 0 if the AOF is not open (unit tests).
+uint64_t aof_rotate();
+
+// Deletes every segment with seq <= covered_seq (never the open one) and
+// fsyncs the directory. Returns how many files were removed.
+int aof_delete_segments_upto(uint64_t covered_seq);
+
+// Sequence number of the currently open segment (0 if none).
+uint64_t aof_current_seq();
+
+// Bytes written to the open segment since it was opened.
+uint64_t aof_current_size();
+
+// Called from the timer tick: under "everysec", fsyncs the open segment if
+// anything was written since the last fsync.
+void aof_periodic_fsync();
+
+// Called on shutdown: fsyncs and closes the open segment.
+void aof_close();
+
+// fsync() on a directory, so a rename/create/unlink inside it is durable.
+bool fsync_directory(const char *path);

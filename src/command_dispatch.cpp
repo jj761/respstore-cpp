@@ -4,6 +4,7 @@
 #include "datastore/list_store.h"
 #include "datastore/zset_store.h"
 #include "aof.h"
+#include "persistence.h"
 #include "rdb.h"
 #include "server.h"
 
@@ -943,13 +944,9 @@ namespace
         }
     }
 
-    // SAVE -- synchronous snapshot. Blocks the event loop until the entire
-    // dataset is written to disk; real Redis's SAVE has the same blocking
-    // characteristic (BGSAVE exists precisely to avoid it). Truncates the
-    // AOF afterward since the fresh snapshot now supersedes every write
-    // the AOF had recorded -- an AOF replay on top of a freshly-saved RDB
-    // would otherwise redundantly replay writes already captured in the
-    // snapshot.
+    // SAVE -- synchronous snapshot. Blocks the event loop until the
+    // snapshot is durable (BGSAVE exists precisely to avoid that). The
+    // ordering that makes it crash-safe lives in persistence.cpp.
     void cmd_save(ClientConnection &conn, const std::vector<std::string> &args)
     {
         if (args.size() != 1)
@@ -957,24 +954,17 @@ namespace
             send_wrong_arity(conn, "save");
             return;
         }
-        rdb_save();
-        aof_truncate();
+        std::string err;
+        if (!persistence_save(err))
+        {
+            send_error(conn, err);
+            return;
+        }
         send_simple(conn, "OK");
     }
 
-    // BGSAVE -- forks a child process to do the actual save, so the
-    // parent's event loop is never blocked. The child calls the exact
-    // same rdb_save() used by SAVE (no separate "child" save path), then
-    // the exact same aof_truncate(), then exits immediately via _exit() --
-    // not return/exit(), to skip C++ static destructors and atexit
-    // handlers registered by the parent process, which the child
-    // inherited via fork() but which are not safe or meaningful to run
-    // twice (see Server::close_fds_for_fork_child()'s own rationale for
-    // why the child must not behave like a second copy of the live
-    // server). The parent immediately replies "Background saving started"
-    // without waiting -- real completion is polled for later via
-    // Server::handle_timer_tick()'s waitpid(WNOHANG) check, not observed
-    // here.
+    // BGSAVE -- forks a child that writes the snapshot while the parent
+    // keeps serving. Refused while another background save is running.
     void cmd_bgsave(ClientConnection &conn, const std::vector<std::string> &args)
     {
         if (args.size() != 1)
@@ -982,32 +972,78 @@ namespace
             send_wrong_arity(conn, "bgsave");
             return;
         }
-
-        pid_t pid = fork();
-        if (pid < 0)
+        std::string err;
+        if (!persistence_bgsave_start(err))
         {
-            send_error(conn, "ERR fork failed, cannot background save");
+            send_error(conn, err);
             return;
         }
-
-        if (pid == 0)
-        {
-            // Child.
-            if (g_server != nullptr)
-            {
-                g_server->close_fds_for_fork_child();
-            }
-            rdb_save();
-            aof_truncate();
-            _exit(0);
-        }
-
-        // Parent.
-        if (g_server != nullptr)
-        {
-            g_server->set_bgsave_child_pid(pid);
-        }
         send_simple(conn, "Background saving started");
+    }
+
+    // LASTSAVE -- unix time of the last successful SAVE/BGSAVE.
+    void cmd_lastsave(ClientConnection &conn, const std::vector<std::string> &args)
+    {
+        if (args.size() != 1)
+        {
+            send_wrong_arity(conn, "lastsave");
+            return;
+        }
+        send_integer(conn, persistence_info().last_save_time);
+    }
+
+    // INFO [section] -- "key:value" lines grouped under "# Section" headers,
+    // the same text format redis-cli and client libraries expect.
+    void cmd_info(ClientConnection &conn, const std::vector<std::string> &args)
+    {
+        if (args.size() > 2)
+        {
+            send_wrong_arity(conn, "info");
+            return;
+        }
+        std::string want = args.size() == 2 ? to_lower(args[1]) : "all";
+        auto wanted = [&want](const char *section)
+        {
+            return want == "all" || want == "default" || want == "everything" || want == section;
+        };
+        std::string out;
+        if (wanted("server"))
+        {
+            static const long long started = wall_clock_now_ms();
+            out += "# Server\r\n";
+            out += "respstore_version:" RESPSTORE_VERSION "\r\n";
+            out += "process_id:" + std::to_string(getpid()) + "\r\n";
+            if (g_server != nullptr)
+                out += "tcp_port:" + std::to_string(g_server->port()) + "\r\n";
+            out += "uptime_in_seconds:" + std::to_string((wall_clock_now_ms() - started) / 1000) + "\r\n";
+            out += "\r\n";
+        }
+        if (wanted("clients"))
+        {
+            out += "# Clients\r\n";
+            out += "connected_clients:" + std::to_string(g_server ? g_server->client_count() : 0) + "\r\n";
+            out += "\r\n";
+        }
+        if (wanted("persistence"))
+        {
+            PersistenceInfo p = persistence_info();
+            out += "# Persistence\r\n";
+            out += "loading:0\r\n";
+            out += "rdb_changes_since_last_save:" + std::to_string(p.changes_since_last_save) + "\r\n";
+            out += std::string("rdb_bgsave_in_progress:") + (p.bgsave_in_progress ? "1" : "0") + "\r\n";
+            out += "rdb_last_save_time:" + std::to_string(p.last_save_time) + "\r\n";
+            out += std::string("rdb_last_bgsave_status:") + (p.last_bgsave_ok ? "ok" : "err") + "\r\n";
+            out += "rdb_covered_aof_seq:" + std::to_string(p.snapshot_covered_seq) + "\r\n";
+            out += "aof_enabled:1\r\n";
+            out += "aof_current_segment:" + std::to_string(p.aof_current_seq) + "\r\n";
+            out += "aof_current_size:" + std::to_string(p.aof_current_size) + "\r\n";
+            const char *policy = aof_fsync_policy() == AofFsyncPolicy::Always     ? "always"
+                                 : aof_fsync_policy() == AofFsyncPolicy::EverySec ? "everysec"
+                                                                                  : "no";
+            out += std::string("aof_fsync:") + policy + "\r\n";
+            out += "\r\n";
+        }
+        send_bulk(conn, out);
     }
 
     const std::unordered_map<std::string, CommandSpec> &command_table()
@@ -1025,6 +1061,8 @@ namespace
             {"TYPE", {cmd_type, false}},
             {"SAVE", {cmd_save, false}},
             {"BGSAVE", {cmd_bgsave, false}},
+            {"LASTSAVE", {cmd_lastsave, false}},
+            {"INFO", {cmd_info, false}},
             {"INCR", {cmd_incr, true}},
             {"DECR", {cmd_decr, true}},
             {"APPEND", {cmd_append, true}},
@@ -1077,6 +1115,7 @@ void execute_command(ClientConnection &conn, const std::vector<std::string> &arg
         {
             aof_log(args);
         }
+        persistence_note_write();
         propagate_to_followers(args);
     }
 }

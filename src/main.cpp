@@ -1,6 +1,6 @@
 #include "server.h"
 #include "aof.h"
-#include "rdb.h"
+#include "persistence.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -14,10 +14,13 @@ namespace
     void print_usage(const char *prog)
     {
         std::fprintf(stderr,
-                     "usage: %s [port] [--port N] [--dir PATH]\n"
-                     "  --port N    TCP port to listen on (default 6380)\n"
-                     "  --dir PATH  data directory for respstore.aof / respstore.rdb\n"
-                     "              (default: the current directory)\n",
+                     "usage: %s [port] [options]\n"
+                     "  --port N                     TCP port to listen on (default 6380)\n"
+                     "  --dir PATH                   data directory for the AOF segments and the\n"
+                     "                               snapshot (default: the current directory)\n"
+                     "  --appendfsync always|everysec|no   AOF fsync policy (default always)\n"
+                     "  --aof-load-truncated yes|no  discard a torn final AOF record at startup\n"
+                     "                               instead of refusing to start (default yes)\n",
                      prog);
     }
 
@@ -51,7 +54,7 @@ int main(int argc, char **argv)
             print_usage(argv[0]);
             return 0;
         }
-        if (arg == "--port" || arg == "--dir")
+        if (arg == "--port" || arg == "--dir" || arg == "--appendfsync" || arg == "--aof-load-truncated")
         {
             if (i + 1 >= argc)
             {
@@ -67,9 +70,34 @@ int main(int argc, char **argv)
                     return 1;
                 }
             }
-            else
+            else if (arg == "--dir")
             {
                 dir = value;
+            }
+            else if (arg == "--appendfsync")
+            {
+                std::string v = value;
+                if (v == "always")
+                    aof_set_fsync_policy(AofFsyncPolicy::Always);
+                else if (v == "everysec")
+                    aof_set_fsync_policy(AofFsyncPolicy::EverySec);
+                else if (v == "no")
+                    aof_set_fsync_policy(AofFsyncPolicy::No);
+                else
+                {
+                    std::fprintf(stderr, "invalid --appendfsync value: %s\n", value);
+                    return 1;
+                }
+            }
+            else
+            {
+                std::string v = value;
+                if (v != "yes" && v != "no")
+                {
+                    std::fprintf(stderr, "invalid --aof-load-truncated value: %s\n", value);
+                    return 1;
+                }
+                aof_set_load_truncated(v == "yes");
             }
             continue;
         }
@@ -98,13 +126,18 @@ int main(int argc, char **argv)
     }
 
     install_signal_handlers();
-    aof_init();
 
     Server server(port);
     g_server = &server;
 
-    rdb_load();
-    aof_replay();
+    std::string err;
+    if (!persistence_startup(err))
+    {
+        std::fprintf(stderr, "FATAL: %s\n", err.c_str());
+        return 1;
+    }
 
-    return server.run();
+    int rc = server.run();
+    persistence_shutdown();
+    return rc;
 }
