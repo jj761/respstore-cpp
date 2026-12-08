@@ -140,7 +140,7 @@ The `--appendfsync` policy decides when a write reaches stable storage relative 
 | `everysec` | Once a second, from the timer | About the last second of writes | Small |
 | `no` | Left to the kernel | Whatever the kernel had not written back (by default up to about 30 s on Linux) | None |
 
-Every record is passed to `write()` while the command executes, before its reply is sent, so a process crash (`kill -9`, a segfault) loses nothing acknowledged under any policy; the policies differ only on power loss or a kernel crash.
+Every record is passed to `write()` before its reply is sent (the records of a batch of pipelined commands in one call), so a process crash (`kill -9`, a segfault) loses nothing acknowledged under any policy; the policies differ only on power loss or a kernel crash.
 
 What the tests prove:
 
@@ -191,7 +191,7 @@ Bugs found in the original version, with their root causes, fixes and regression
 
 ## Benchmarks
 
-All numbers come from one laptop: Intel i7-1255U, 6 logical CPUs, under WSL2 (kernel 6.6.87.2), against Redis 7.0.15 on the same machine. Both servers run with their append-only log on and the same fsync policy; Redis has RDB snapshots off. The client is the stock `redis-benchmark`: 50 connections, 64-byte values, random keys out of 100,000 (`-r 100000`), so every write does real work. Each cell is the median of 3 runs, and runs alternate between the two servers so that drift (turbo, heat, background load) hits both equally. Reproduce with `python3 benchmarks/bench.py`. Raw output, including the before and after runs below, is in [benchmarks/results.md](benchmarks/results.md).
+All numbers come from one laptop: Intel i7-1255U, 6 logical CPUs, under WSL2 (kernel 6.6.87.2), against Redis 7.0.15 on the same machine. Both servers run with their append-only log on and the same fsync policy; Redis has RDB snapshots off. The client is the stock `redis-benchmark`: 50 connections, 64-byte values, random keys out of 100,000 (`-r 100000`), so every write does real work. Each cell is the median of 3 runs, and runs alternate between the two servers so that drift (turbo, heat, background load) hits both equally. Reproduce with `python3 benchmarks/bench.py`. Raw output, including the before and after runs below, is in [benchmarks/results.md](benchmarks/results.md). This matrix was measured before F22 (Optimization 3 below); see there for why it has not been re-run yet.
 
 Requests per second (ratio = respstore / Redis):
 
@@ -207,7 +207,7 @@ Requests per second (ratio = respstore / Redis):
 How to read it:
 
 - Without pipelining, both servers are bound by round trips and system calls, and respstore lands between 80% and 126% of Redis on every write and on GET outside the `always` rows.
-- At pipeline depth 16 with `no` or `everysec`, Redis is ahead on most writes: respstore reaches 77 to 89% of Redis on SET and INCR, and 49 to 70% on ZADD into one large sorted set. These gaps have not been profiled yet, so no cause is claimed here; they are the first thing to look at next.
+- At pipeline depth 16 with `no` or `everysec`, Redis is ahead on most writes: respstore reaches 77 to 89% of Redis on SET and INCR, and 49 to 70% on ZADD into one large sorted set. Profiling found that most of the SET and INCR gap was one `write()` per logged command (F22, Optimization 3 below).
 - With `always`, both servers are bound by the disk flush (about 2,000 writes per second without pipelining), and respstore matches Redis because both share one fsync among all the writes of an event-loop pass (see below).
 - Treat differences under about 15% as noise. An earlier run of the matrix on the same day (before random keys and interleaving were added) differed from this one by more than that in several cells, for both servers. The GET cells in the `always` rows come from runs of well under a second and swing the most.
 
@@ -240,6 +240,25 @@ Same machine, same settings, 2,000 requests per test, median of 3 interleaved ru
 | 16 | LPUSH | 110 | 20,619 | 26,316 |
 
 20 to 25x without pipelining and about 190 to 210x at depth 16, where one fsync can now cover up to 800 writes (50 clients x 16).
+
+### Optimization 3: one AOF write per batch instead of one per command (F22)
+
+To find where the SET and INCR gap at pipeline 16 came from, both servers were profiled on the same workload: callgrind for user-space instructions, and the kernel's per-process counters (`/proc/<pid>/stat` for user and kernel CPU time, `/proc/<pid>/io` for system calls) for the rest, because `perf` is not available under this WSL2 kernel. respstore was not doing more user-space work than Redis: about 8,200 instructions per pipelined SET against about 10,500 for Redis, and equal or lower user CPU per request on SET and INCR. The difference was in the kernel. respstore made one `write()` to the AOF per logged command, 1.000 write calls per request against 0.065 for Redis (whose count includes its replies, since Redis answers with `write()` where respstore uses `send()`, which these counters do not include). Redis collects the records of an event-loop pass in a buffer and writes them once. GET, which logs nothing, had the same kernel time per request as Redis.
+
+Now `aof_log` appends to a buffer, and the buffer is passed to `write()` in one call before the first reply of the batch is sent, at the end of every event-loop pass, and before any fsync, rotation or close. No reply leaves before its record has reached the kernel, so a process crash still loses nothing acknowledged. A test counts the server's write calls and checks that 16 pipelined SETs now cost 1 instead of 16.
+
+CPU time and write calls per request (write calls counted by `/proc/<pid>/io`; Redis's include its replies), before and after, with Redis on the same runs (pipeline 16, 50 clients, random keys, 400,000 requests; median of 3 runs, alternating before, after and Redis):
+
+| fsync | command | write calls before / after / Redis | kernel µs before / after / Redis | user µs before / after / Redis |
+|---|---|---|---|---|
+| no | SET | 1.000 / 0.062 / 0.065 | 2.12 / 1.32 / 1.18 | 2.98 / 2.67 / 3.40 |
+| no | INCR | 1.000 / 0.062 / 0.065 | 1.93 / 1.18 / 0.80 | 2.12 / 2.02 / 2.35 |
+| no | ZADD | 1.000 / 0.062 / 0.065 | 3.98 / 2.83 / 1.12 | 15.65 / 15.07 / 8.95 |
+| everysec | SET | 1.000 / 0.062 / 0.065 | 2.20 / 1.85 / 1.12 | 3.17 / 2.77 / 3.60 |
+| everysec | INCR | 1.000 / 0.062 / 0.065 | 1.98 / 1.23 / 1.38 | 2.38 / 2.17 / 3.08 |
+| everysec | ZADD | 1.000 / 0.062 / 0.065 | 11.70 / 6.00 / 2.23 | 26.30 / 20.70 / 10.28 |
+
+Kernel time per request fell in all 18 before and after pairs. Throughput could not be measured reliably on the evening of this change: a Docker workload with its own load generator was using 25 to 95% of the CPU inside the same WSL2 virtual machine, and `bench.py` results swung by more than 2x between runs for both servers, including on GET, which this change does not touch (raw output in [benchmarks/results.md](benchmarks/results.md)). The CPU times above are far less sensitive to that than requests per second. The matrix at the top of this section should be re-run on a quiet machine.
 
 ## Known limitations and non-goals
 

@@ -103,6 +103,63 @@ namespace
         RespClient c2(port);
         check(c2.cmd({"DBSIZE"}).is_int(kPipeline), "group commit: every acknowledged write survives kill -9");
     }
+
+    // Write-class system calls (write, writev, ...) the process has made, from
+    // /proc/<pid>/io. Replies go out with send(), which is not counted, so
+    // under appendfsync no this counts only the writes to the AOF.
+    long long write_syscalls(pid_t pid)
+    {
+        std::string io = read_file("/proc/" + std::to_string(pid) + "/io");
+        size_t at = io.find("syscw:");
+        if (at == std::string::npos)
+            return -1;
+        return std::atoll(io.c_str() + at + 6);
+    }
+
+    // The records of one client's pipelined writes are buffered and passed to
+    // write() together, before the first of their replies is sent, instead of
+    // one write() per record (F22). Redis does the same with its AOF buffer.
+    void test_aof_write_batching()
+    {
+        TempDir dir;
+        int port = find_free_port();
+        ServerProcess s(dir.path(), port, {"--appendfsync", "no"});
+        if (!s.start())
+        {
+            check(false, "AOF batching: server starts");
+            return;
+        }
+        RespClient c(port);
+        long long before = write_syscalls(s.pid());
+        check(before >= 0, "AOF batching: /proc/<pid>/io reports syscw");
+
+        constexpr int kPipeline = 16;
+        std::string batch;
+        for (int i = 0; i < kPipeline; ++i)
+            batch += encode_command({"SET", "wb" + std::to_string(i), "v"});
+        c.send_raw(batch);
+        int ok = 0;
+        for (int i = 0; i < kPipeline; ++i)
+            ok += c.read_reply().is_ok() ? 1 : 0;
+        long long used = write_syscalls(s.pid()) - before;
+        check(ok == kPipeline, "AOF batching: all 16 pipelined SETs acknowledged");
+        check(used >= 1 && used <= 4,
+              "AOF batching: 16 pipelined writes cost a few write() calls, not one each (used " +
+                  std::to_string(used) + ")");
+
+        // Every acknowledged record is already in the file (written before
+        // its reply was sent), so a process crash right now loses nothing.
+        auto log = parse_log(read_file(newest_aof(dir.path())));
+        int sets = 0;
+        for (const auto &cmd : log)
+            sets += (!cmd.empty() && cmd[0] == "SET") ? 1 : 0;
+        check(sets == kPipeline, "AOF batching: all 16 records are in the AOF once their replies arrive");
+        s.kill9();
+        ServerProcess s2(dir.path(), port);
+        s2.start();
+        RespClient c2(port);
+        check(c2.cmd({"DBSIZE"}).is_int(kPipeline), "AOF batching: every acknowledged write survives kill -9");
+    }
 } // namespace
 
 int main()
@@ -162,5 +219,6 @@ int main()
           "F9 TTL survives replay of the canonical record (" + ttl.describe() + ")");
 
     test_group_commit();
+    test_aof_write_batching();
     return test_summary();
 }

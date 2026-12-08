@@ -58,12 +58,19 @@ std::vector<uint64_t> aof_list_segments();
 // new writes. Returns false with a message in err on any fatal problem.
 bool aof_startup(uint64_t covered_seq, std::string &err);
 
-// Appends one write command (RESP-encoded) to the open segment. A silent
-// no-op if no segment is open (unit tests never call aof_startup(), so
-// execute_command() works there without touching the filesystem), and
-// while replaying. Fatal (exit) if the write or fsync fails: the server must
-// not acknowledge a write it could not make durable.
+// Appends one write command (RESP-encoded) to the open segment's buffer;
+// aof_write_pending() passes it to write(). A silent no-op if no segment is
+// open (unit tests never call aof_startup(), so execute_command() works
+// there without touching the filesystem), and while replaying.
 void aof_log(const std::vector<std::string> &args);
+
+// Passes every buffered record to write(), in one call when the kernel takes
+// it all. The server calls it before sending any reply and at the end of
+// every event-loop pass, so no reply leaves before its write has reached the
+// kernel, and a pipeline of writes costs one write() instead of one per
+// record (F22). Fatal (exit) if the write fails: the server must not
+// acknowledge a write it could not make.
+void aof_write_pending();
 
 // True while aof_startup() is replaying segments.
 bool aof_is_replaying();

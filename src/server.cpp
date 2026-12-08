@@ -443,6 +443,9 @@ bool Server::process_commands(ClientConnection &conn)
 
 bool Server::flush_output(ClientConnection &conn)
 {
+    // Records of the writes being answered reach the AOF before any reply
+    // does, so a process crash cannot lose an acknowledged write.
+    aof_write_pending();
     while (conn.write_offset < conn.write_buffer.size())
     {
         ssize_t n = send(conn.fd, conn.write_buffer.data() + conn.write_offset,
@@ -630,6 +633,10 @@ bool Server::add_connection(int fd, bool master_link)
 
 void Server::after_events()
 {
+    // Writes that sent no reply this pass (commands from our master, or
+    // replies held back by backpressure) still reach the AOF every pass.
+    aof_write_pending();
+
     for (int fd : to_close_)
         if (find_client(fd) != nullptr)
             close_client(fd);
