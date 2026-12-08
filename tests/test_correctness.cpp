@@ -163,6 +163,29 @@ namespace
         check(run(c, {"TTL", "t"}) == ":10\r\n", "F15 TTL 0.3 s after EX 10 reports 10 (rounded), not 9");
     }
 
+    // Found by the differential test against real Redis: integers follow
+    // Redis's strict rules (no leading zeros, no "+", no "-0").
+    void test_strict_integers()
+    {
+        ClientConnection c;
+        run(c, {"SET", "lz", "080"});
+        check(run(c, {"INCR", "lz"}) == "-ERR value is not an integer or out of range\r\n",
+              "INCR on \"080\" is an error like Redis, not 81");
+        run(c, {"SET", "nz", "-0"});
+        check(run(c, {"DECR", "nz"}) == "-ERR value is not an integer or out of range\r\n", "DECR on \"-0\" is an error");
+        run(c, {"SET", "ok", "-42"});
+        check(run(c, {"INCR", "ok"}) == ":-41\r\n", "INCR on a plain negative integer works");
+        run(c, {"SET", "e", "v"});
+        check(run(c, {"EXPIRE", "e", "+10"}) == "-ERR value is not an integer or out of range\r\n",
+              "integer arguments with a '+' sign are rejected");
+        check(run(c, {"EXPIRE", "e", "010"}) == "-ERR value is not an integer or out of range\r\n",
+              "integer arguments with leading zeros are rejected");
+        run(c, {"SET", "max", "9223372036854775807"});
+        check(run(c, {"INCR", "max"}) == "-ERR increment or decrement would overflow\r\n", "INCR at LLONG_MAX overflows cleanly");
+        run(c, {"SET", "min", "-9223372036854775808"});
+        check(run(c, {"DECR", "min"}) == "-ERR increment or decrement would overflow\r\n", "DECR at LLONG_MIN overflows cleanly");
+    }
+
     // F8: sorted-set memory per key.
     long rss_kb()
     {
@@ -202,6 +225,7 @@ int main()
     test_new_ttl_commands();
     test_f14_formatting();
     test_f15_ttl_rounding();
+    test_strict_integers();
     test_f8_zset_memory();
     return test_summary();
 }

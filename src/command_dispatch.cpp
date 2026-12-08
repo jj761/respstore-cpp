@@ -3,6 +3,7 @@
 #include "persistence.h"
 #include "rdb.h"
 #include "server.h"
+#include "util/strconv.h"
 
 #include <algorithm>
 #include <cctype>
@@ -40,7 +41,12 @@ namespace
     WriteObserver g_write_observer;
 
     // Cross-type keyspace lookup for DEL/EXISTS/EXPIRE/TTL/TYPE and friends.
-    // Fixed check order string -> hash -> list -> zset, first match wins.
+    //
+    // Invariant (WP4): a key lives in at most one of the four stores. Every
+    // type-specific command checks the key's type first and replies
+    // WRONGTYPE on a mismatch, and SET removes the key from the other stores
+    // before writing, so the invariant holds by construction and the first
+    // match below is the only match.
     enum class KeyType
     {
         None,
@@ -82,6 +88,13 @@ namespace
         return false;
     }
 
+    const char *const kWrongType = "WRONGTYPE Operation against a key holding the wrong kind of value";
+
+    // True (and the WRONGTYPE error sent) if `key` exists with a type other
+    // than `want`. A missing key is fine: the command will create it or
+    // treat it as empty.
+    bool reject_wrong_type(ClientConnection &conn, const std::string &key, KeyType want);
+
     std::string to_upper(const std::string &s)
     {
         std::string out = s;
@@ -113,17 +126,21 @@ namespace
         send_error(conn, "ERR wrong number of arguments for '" + to_lower(command_name) + "' command");
     }
 
+    bool reject_wrong_type(ClientConnection &conn, const std::string &key, KeyType want)
+    {
+        KeyType have = find_key_type(key);
+        if (have == KeyType::None || have == want)
+            return false;
+        send_error(conn, kWrongType);
+        return true;
+    }
+
     const char *const kNotInteger = "ERR value is not an integer or out of range";
     const char *const kNotFloat = "ERR value is not a valid float";
 
     bool parse_strict_ll(const std::string &s, long long &out)
     {
-        if (s.empty())
-        {
-            return false;
-        }
-        auto result = std::from_chars(s.data(), s.data() + s.size(), out);
-        return result.ec == std::errc() && result.ptr == s.data() + s.size();
+        return parse_redis_int(s, out);
     }
 
     // Parses a score or increment. Accepts what Redis accepts (an optional
@@ -305,11 +322,18 @@ namespace
             }
         }
 
-        bool key_exists = g_string_store.exists(key);
+        KeyType existing = find_key_type(key);
+        bool key_exists = existing != KeyType::None;
         if ((has_nx && key_exists) || (has_xx && !key_exists))
         {
             send_null_bulk(conn);
             return;
+        }
+        if (key_exists && existing != KeyType::String)
+        {
+            // SET overwrites a key of any type, like Redis: drop the old
+            // value so the key never lives in two stores at once.
+            delete_key(key);
         }
 
         if (keep_ttl)
@@ -337,6 +361,8 @@ namespace
             send_wrong_arity(conn, "get");
             return;
         }
+        if (reject_wrong_type(conn, args[1], KeyType::String))
+            return;
         std::string value;
         if (g_string_store.get(args[1], value))
         {
@@ -506,6 +532,8 @@ namespace
     void incr_generic(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx,
                       long long delta)
     {
+        if (reject_wrong_type(conn, args[1], KeyType::String))
+            return;
         long long result = 0;
         std::string error;
         if (!g_string_store.incr_by(args[1], delta, result, error))
@@ -544,6 +572,8 @@ namespace
             send_wrong_arity(conn, "append");
             return;
         }
+        if (reject_wrong_type(conn, args[1], KeyType::String))
+            return;
         ctx.dirty();
         send_integer(conn, static_cast<long long>(g_string_store.append(args[1], args[2])));
     }
@@ -555,6 +585,8 @@ namespace
             send_wrong_arity(conn, "strlen");
             return;
         }
+        if (reject_wrong_type(conn, args[1], KeyType::String))
+            return;
         send_integer(conn, static_cast<long long>(g_string_store.strlen_of(args[1])));
     }
 
@@ -567,6 +599,8 @@ namespace
             send_wrong_arity(conn, "hset");
             return;
         }
+        if (reject_wrong_type(conn, args[1], KeyType::Hash))
+            return;
 
         const std::string &key = args[1];
         long long new_fields = 0;
@@ -588,6 +622,8 @@ namespace
             send_wrong_arity(conn, "hget");
             return;
         }
+        if (reject_wrong_type(conn, args[1], KeyType::Hash))
+            return;
         std::string value;
         if (g_hash_store.hget(args[1], args[2], value))
         {
@@ -606,6 +642,8 @@ namespace
             send_wrong_arity(conn, "hdel");
             return;
         }
+        if (reject_wrong_type(conn, args[1], KeyType::Hash))
+            return;
         std::vector<std::string> fields(args.begin() + 2, args.end());
         size_t removed = g_hash_store.hdel(args[1], fields);
         if (removed > 0)
@@ -620,6 +658,8 @@ namespace
             send_wrong_arity(conn, "hgetall");
             return;
         }
+        if (reject_wrong_type(conn, args[1], KeyType::Hash))
+            return;
         send_array(conn, g_hash_store.hgetall(args[1]));
     }
 
@@ -630,6 +670,8 @@ namespace
             send_wrong_arity(conn, "hexists");
             return;
         }
+        if (reject_wrong_type(conn, args[1], KeyType::Hash))
+            return;
         send_integer(conn, g_hash_store.hexists(args[1], args[2]) ? 1 : 0);
     }
 
@@ -642,6 +684,8 @@ namespace
             send_wrong_arity(conn, "lpush");
             return;
         }
+        if (reject_wrong_type(conn, args[1], KeyType::List))
+            return;
         std::vector<std::string> values(args.begin() + 2, args.end());
         ctx.dirty();
         send_integer(conn, g_list_store.lpush(args[1], values));
@@ -654,6 +698,8 @@ namespace
             send_wrong_arity(conn, "rpush");
             return;
         }
+        if (reject_wrong_type(conn, args[1], KeyType::List))
+            return;
         std::vector<std::string> values(args.begin() + 2, args.end());
         ctx.dirty();
         send_integer(conn, g_list_store.rpush(args[1], values));
@@ -683,6 +729,8 @@ namespace
                 return;
             }
         }
+        if (reject_wrong_type(conn, args[1], KeyType::List))
+            return;
         auto result = left ? g_list_store.lpop(args[1], count) : g_list_store.rpop(args[1], count);
         if (result.has_value() && !result->empty())
         {
@@ -731,6 +779,8 @@ namespace
             send_error(conn, kNotInteger);
             return;
         }
+        if (reject_wrong_type(conn, args[1], KeyType::List))
+            return;
         send_array(conn, g_list_store.lrange(args[1], start, stop));
     }
 
@@ -741,6 +791,8 @@ namespace
             send_wrong_arity(conn, "llen");
             return;
         }
+        if (reject_wrong_type(conn, args[1], KeyType::List))
+            return;
         send_integer(conn, g_list_store.llen(args[1]));
     }
 
@@ -765,6 +817,8 @@ namespace
             }
             pairs.emplace_back(score, args[i + 1]);
         }
+        if (reject_wrong_type(conn, args[1], KeyType::Zset))
+            return;
         long long changed = 0;
         long long added = g_zset_store.zadd(args[1], pairs, &changed);
         if (changed > 0)
@@ -779,6 +833,8 @@ namespace
             send_wrong_arity(conn, "zscore");
             return;
         }
+        if (reject_wrong_type(conn, args[1], KeyType::Zset))
+            return;
         auto score = g_zset_store.zscore(args[1], args[2]);
         if (!score.has_value())
         {
@@ -795,6 +851,8 @@ namespace
             send_wrong_arity(conn, "zrank");
             return;
         }
+        if (reject_wrong_type(conn, args[1], KeyType::Zset))
+            return;
         auto rank = g_zset_store.zrank(args[1], args[2]);
         if (!rank.has_value())
         {
@@ -817,6 +875,8 @@ namespace
             send_error(conn, kNotFloat);
             return;
         }
+        if (reject_wrong_type(conn, args[1], KeyType::Zset))
+            return;
         auto new_score = g_zset_store.zincrby(args[1], increment, args[3]);
         if (!new_score.has_value())
         {
@@ -850,6 +910,8 @@ namespace
             send_error(conn, kNotInteger);
             return;
         }
+        if (reject_wrong_type(conn, args[1], KeyType::Zset))
+            return;
 
         auto result = g_zset_store.zrange(args[1], start, stop);
         std::vector<std::string> reply;
@@ -872,6 +934,8 @@ namespace
             send_wrong_arity(conn, "zrem");
             return;
         }
+        if (reject_wrong_type(conn, args[1], KeyType::Zset))
+            return;
         std::vector<std::string> members(args.begin() + 2, args.end());
         long long removed = g_zset_store.zrem(args[1], members);
         if (removed > 0)
@@ -1058,6 +1122,16 @@ namespace
     }
 
 } // namespace
+
+bool keyspace_delete(const std::string &key)
+{
+    bool removed = false;
+    removed |= g_string_store.del(key);
+    removed |= g_hash_store.del(key);
+    removed |= g_list_store.del(key);
+    removed |= g_zset_store.del(key);
+    return removed;
+}
 
 void set_write_observer(WriteObserver observer)
 {

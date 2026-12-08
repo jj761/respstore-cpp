@@ -57,6 +57,11 @@ void execute_command(ClientConnection &conn, const std::vector<std::string> &arg
 // replication stream. Not called during AOF replay.
 void record_write(const std::vector<std::string> &argv);
 
+// Removes `key` from all four stores. Used by the snapshot loader so a
+// duplicate key in a snapshot (which a correct writer never produces) ends
+// up in exactly one store, the last one read.
+bool keyspace_delete(const std::string &key);
+
 // TEST/INTROSPECTION hook: called with every record passed to
 // record_write(). Pass nullptr to remove.
 using WriteObserver = std::function<void(const std::vector<std::string> &)>;

@@ -1,5 +1,5 @@
 #include "datastore/string_store.h"
-#include <charconv>
+#include "util/strconv.h"
 #include <limits>
 
 void StringStore::set(const std::string &key, const std::string &value, Deadline expires_at)
@@ -38,9 +38,7 @@ bool StringStore::incr_by(const std::string &key, long long delta, long long &ou
 
     if (entry != nullptr)
     {
-        const std::string &s = entry->value;
-        auto parse_result = std::from_chars(s.data(), s.data() + s.size(), current);
-        if (s.empty() || parse_result.ec != std::errc() || parse_result.ptr != s.data() + s.size())
+        if (!parse_redis_int(entry->value, current))
         {
             out_error = "ERR value is not an integer or out of range";
             return false;

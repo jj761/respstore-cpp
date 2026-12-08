@@ -60,6 +60,7 @@ respstore_unit_test(hash_store_ttl)
 respstore_unit_test(list_store_ttl)
 respstore_unit_test(zset_store_ttl)
 respstore_unit_test(correctness)
+respstore_unit_test(keyspace)
 
 # Integration tests: start the real respstore binary as a child process and
 # talk to it over TCP (see tests/test_util.h ServerProcess/RespClient).

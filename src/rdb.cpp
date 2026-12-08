@@ -264,6 +264,7 @@ namespace
             if (!r.str(key) || !r.u64(expires_wire))
                 return fail("snapshot is truncated inside a key header");
             auto expires_at = wire_to_expires_at(expires_wire);
+            keyspace_delete(key); // defensive: a later record for the same key wins
 
             switch (static_cast<RdbType>(tag))
             {

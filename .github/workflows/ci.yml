@@ -34,3 +34,17 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: ctest --test-dir build-asan --output-on-failure
+
+  differential:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install redis-server
+        run: sudo apt-get update && sudo apt-get install -y redis-server
+      - name: Build
+        run: cmake -S . -B build && cmake --build build -j --target respstore
+      - name: Compare against real Redis
+        run: |
+          for seed in 1 2 3; do
+            python3 scripts/differential_test.py --respstore build/respstore --steps 20000 --seed $seed
+          done
