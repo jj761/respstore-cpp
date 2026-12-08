@@ -64,6 +64,7 @@ respstore_unit_test(correctness)
 respstore_unit_test(keyspace)
 respstore_unit_test(rdb_image)
 respstore_unit_test(commands)
+target_compile_definitions(test_commands PRIVATE RESPSTORE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 
 # Integration tests: start the real respstore binary as a child process and
 # talk to it over TCP (see tests/test_util.h ServerProcess/RespClient).

@@ -7,6 +7,9 @@
 #include "resp_parser.h"
 
 #include <algorithm>
+#include <fstream>
+#include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -178,6 +181,47 @@ namespace
                                     "# Replication", "# Keyspace"})
             check(everything.find(section) != std::string::npos, std::string("INFO includes ") + section);
     }
+    // The command list in README.md (between the <!-- commands --> markers)
+    // must name exactly the commands in the command table.
+    void test_readme_lists_every_command()
+    {
+        std::ifstream in(std::string(RESPSTORE_SOURCE_DIR) + "/README.md");
+        std::stringstream ss;
+        ss << in.rdbuf();
+        std::string readme = ss.str();
+        size_t begin = readme.find("<!-- commands -->");
+        size_t end = readme.find("<!-- /commands -->");
+        check(begin != std::string::npos && end != std::string::npos && begin < end,
+              "README.md has a <!-- commands --> section");
+        if (begin == std::string::npos || end == std::string::npos || begin >= end)
+            return;
+        std::string section = readme.substr(begin, end - begin);
+
+        std::set<std::string> listed;
+        size_t pos = 0;
+        while ((pos = section.find('`', pos)) != std::string::npos)
+        {
+            size_t close = section.find('`', pos + 1);
+            if (close == std::string::npos)
+                break;
+            listed.insert(section.substr(pos + 1, close - pos - 1));
+            pos = close + 1;
+        }
+        std::vector<std::string> names = command_names();
+        std::set<std::string> table(names.begin(), names.end());
+
+        std::string missing, extra;
+        for (const auto &n : table)
+            if (!listed.count(n))
+                missing += " " + n;
+        for (const auto &n : listed)
+            if (!table.count(n))
+                extra += " " + n;
+        check(missing.empty(), "README lists every command in the table" +
+                                   (missing.empty() ? std::string() : " (missing:" + missing + ")"));
+        check(extra.empty(), "README lists no command the server lacks" +
+                                 (extra.empty() ? std::string() : " (unknown:" + extra + ")"));
+    }
 } // namespace
 
 int main()
@@ -188,5 +232,6 @@ int main()
     test_dbsize_flushall_keys();
     test_select_quit_command_config();
     test_info_sections();
+    test_readme_lists_every_command();
     return test_summary();
 }

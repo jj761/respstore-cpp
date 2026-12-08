@@ -1,5 +1,214 @@
 # respstore-cpp
 
 [![CI](https://github.com/jj761/respstore-cpp/actions/workflows/ci.yml/badge.svg)](https://github.com/jj761/respstore-cpp/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A Redis-compatible in-memory key-value store written from scratch in C++17. Work in progress; full documentation is coming.
+A Redis-compatible in-memory key-value store written from scratch in C++17: an epoll event loop, the RESP2 protocol, four data types, crash-safe persistence and leader-follower replication.
+
+## What it is
+
+respstore is an educational reimplementation of the core of Redis. It speaks the Redis wire protocol, so the stock `redis-cli` and `redis-benchmark` work against it unchanged, and its replies are checked byte for byte against a real Redis 7 server by a differential test.
+
+Scope, stated honestly:
+
+- It is single-threaded, like the Redis command path. One core, no locks.
+- It implements a subset of Redis: the 57 commands listed below, one database, no authentication, no pub/sub, no transactions, no scripting, no cluster.
+- It is about 6,700 lines of C++ in `src/` and 5,300 lines of tests. Every claim in this README is backed by a test or a measurement in the repository; where something is not tested, this file says so.
+
+## Features
+
+- Strings, hashes, lists and sorted sets. A key holds one type; commands on the wrong type reply `WRONGTYPE`, as in Redis.
+- Key expiry with millisecond precision, lazy and active, stable across restarts and replication.
+- Durable persistence: a segmented append-only file with three fsync policies, plus point-in-time snapshots taken in the foreground (`SAVE`) or in a forked child (`BGSAVE`). Recovery after a crash applies every acknowledged write exactly once.
+- Asynchronous leader-follower replication with full resynchronization, read-only followers, automatic reconnect and promotion.
+- Inline commands, so `telnet` and `nc` work. Pipelining in linear time.
+- Operability: `--bind` (default 127.0.0.1), `--maxclients`, output-buffer backpressure and limits, a query-buffer limit, `INFO` sections (server, clients, memory, persistence, stats, replication, keyspace), clean shutdown on SIGTERM.
+
+### Commands
+
+The list below is checked by `tests/test_commands.cpp` against the server's command table, in both directions, so it cannot go stale.
+
+<!-- commands -->
+| Group | Commands |
+|---|---|
+| Strings | `SET` (EX, PX, EXAT, PXAT, KEEPTTL, NX, XX), `GET`, `MSET`, `MGET`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `APPEND`, `STRLEN` |
+| Hashes | `HSET`, `HGET`, `HDEL`, `HGETALL`, `HEXISTS`, `HLEN` |
+| Lists | `LPUSH`, `RPUSH`, `LPOP`, `RPOP` (with count), `LRANGE`, `LLEN` |
+| Sorted sets | `ZADD`, `ZSCORE`, `ZRANK`, `ZINCRBY`, `ZRANGE` (WITHSCORES), `ZREM`, `ZCARD` |
+| Keys and expiry | `DEL`, `EXISTS`, `TYPE`, `KEYS`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `TTL`, `PTTL`, `PERSIST` |
+| Server | `PING`, `ECHO`, `INFO`, `DBSIZE`, `FLUSHALL`, `SELECT` (0 only), `QUIT`, `COMMAND`, `CONFIG` (GET only) |
+| Persistence | `SAVE`, `BGSAVE`, `LASTSAVE` |
+| Replication | `REPLICAOF`, `SLAVEOF`, `ROLE`, `PSYNC`, `REPLCONF` |
+<!-- /commands -->
+
+## Quick start
+
+Requirements: Linux, a C++17 compiler (tested with g++ 13), CMake 3.16 or later. `redis-cli` is optional but convenient.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+mkdir -p /tmp/respstore-data
+./build/respstore --dir /tmp/respstore-data      # listens on 127.0.0.1:6380
+```
+
+In another terminal:
+
+```text
+$ redis-cli -p 6380
+127.0.0.1:6380> SET greeting hello EX 60
+OK
+127.0.0.1:6380> GET greeting
+"hello"
+127.0.0.1:6380> TTL greeting
+(integer) 60
+127.0.0.1:6380> HSET user:1 name ada lang cpp
+(integer) 2
+127.0.0.1:6380> ZADD board 120 alice 95 bob
+(integer) 2
+127.0.0.1:6380> ZRANGE board 0 -1 WITHSCORES
+1) "bob"
+2) "95"
+3) "alice"
+4) "120"
+127.0.0.1:6380> LPUSH greeting x
+(error) WRONGTYPE Operation against a key holding the wrong kind of value
+```
+
+A two-node replication walkthrough is in [docs/DEMO.md](docs/DEMO.md).
+
+### Command-line flags
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--port N` | 6380 | TCP port (a bare first argument is also read as the port) |
+| `--bind ADDR` | 127.0.0.1 | IPv4 address to listen on; `0.0.0.0` for all interfaces |
+| `--dir PATH` | current directory | Where the AOF segments and the snapshot live |
+| `--appendfsync always\|everysec\|no` | always | When the AOF is fsynced (see Durability) |
+| `--aof-load-truncated yes\|no` | yes | Truncate a torn final AOF record at startup instead of refusing to start |
+| `--maxclients N` | 10000 | Further connections get `-ERR max number of clients reached` |
+| `--replicaof HOST PORT` | none | Start as a follower of HOST:PORT |
+
+## Architecture
+
+```text
+                  +------------------------- one thread, one epoll loop -------------------------+
+ clients  ------> | accept -> read (<= 1 MB per event) -> parser (RESP + inline, pipelined)        |
+ (redis-cli,      |                                          |                                    |
+  benchmark,      |                                          v                                    |
+  followers)      |                         dispatcher: command table (arity, key positions)      |
+                  |                                          |                                    |
+                  |                                          v                                    |
+                  |        stores: string | hash | list | sorted set (skiplist + hash map)       |
+                  |        (KeyedStore<Entry> base: keyspace, TTL, active-expiry cursor)          |
+                  |                                          |                                    |
+                  |                  record_write(argv): the only path for writes                 |
+                  |                   |                      |                                    |
+                  |        AOF segment N (fsync policy)   replica output buffers                  |
+                  |                                                                               |
+ <--------------- | reply -> write_buffer -> send (EPOLLOUT when the socket is full)              |
+                  |                                                                               |
+                  | timerfd every 100 ms: active expiry, everysec fsync, BGSAVE child reaping,    |
+                  |                       replication PING / ACK / reconnect                      |
+                  +-------------------------------------------------------------------------------+
+                         fork() for BGSAVE: the child writes the snapshot and exits
+```
+
+The full walkthrough, file by file, is in [docs/DESIGN.md](docs/DESIGN.md).
+
+## Design decisions and tradeoffs
+
+**Single-threaded epoll.** All state belongs to one thread, so there are no locks and no data races, and each command is atomic for free. The loop is level-triggered: a client that sent a lot of data is read at most 1 MB per turn and the rest is reported again on the next `epoll_wait`, so one busy client cannot starve the others. The cost is one core: throughput is bounded by how fast a single thread can parse, execute and copy replies, and a long command (`KEYS`, `SAVE`, building a full-sync snapshot) blocks everyone while it runs.
+
+**A hand-written skiplist with spans for sorted sets.** A sorted set needs both lookup by member and order by score. A hash map gives member to score in O(1); a skiplist ordered by (score, member) gives ordered range queries. Each forward pointer also stores its span, the number of nodes it skips, so `ZRANK` and `ZRANGE` by index add up spans on the way down and run in O(log n) instead of walking the list. A skiplist was chosen over a balanced tree because insertion and deletion need only local pointer changes, no rotations, and spans are easy to maintain.
+
+**Lazy plus active expiry.** Any lookup that finds an expired key deletes it (lazy), but a key that is never read again would then live forever. So every 100 ms each store also sweeps a bounded slice of its table, resuming where it stopped, and repeats while more than a quarter of the sample had expired, capped at 5 ms per tick. Memory is reclaimed without stalling the loop.
+
+**Steady clock in memory, wall clock on disk.** In memory a deadline is milliseconds on `steady_clock`, so an NTP step or a manual clock change cannot expire or resurrect keys. On disk and on the replication stream a deadline is absolute Unix milliseconds, because a steady-clock value means nothing after a restart or on another machine. Relative commands are rewritten when logged (`SET k v EX 10` is stored as `SET k v PXAT <ms>`, `EXPIRE` as `PEXPIREAT`), so replaying the log later does not restart the timer.
+
+**A segmented AOF whose snapshot knows what it covers.** The AOF is numbered segments (`respstore.aof.000001`, ...). A snapshot is taken right after rotating to a fresh segment, and records in its header `covered_seq`, the last segment whose effects it contains. Startup loads the snapshot, skips segments `<= covered_seq`, and replays the rest. Old segments are deleted only after the new snapshot has been fsynced and renamed into place. At every instant each segment is either inside the snapshot (skipped) or not (replayed), so a crash at any step neither loses an acknowledged write nor applies one twice. The original design truncated a single AOF after the snapshot and could do both (F1, F12 in [docs/BUGS.md](docs/BUGS.md)).
+
+**fork() for BGSAVE.** The child gets a copy-on-write image of the whole dataset at the instant of the fork, so it can serialize a consistent snapshot while the parent keeps serving writes. The parent rotates the AOF before forking, so every later write lands in a segment the snapshot does not claim to cover. The price: pages that the parent modifies while the child runs are copied, so a write-heavy workload during BGSAVE can come close to doubling memory, and `fork()` itself takes time proportional to the page tables of a large heap.
+
+## Durability
+
+The `--appendfsync` policy decides when a write reaches stable storage relative to the reply:
+
+| Policy | fsync | Window of loss on power failure | Throughput cost |
+|---|---|---|---|
+| `always` (default) | `fdatasync` before the reply is sent | None for acknowledged writes | One disk flush per write (see Benchmarks) |
+| `everysec` | Once a second, from the timer | About the last second of writes | Small |
+| `no` | Left to the kernel | Whatever the kernel had not written back (by default up to about 30 s on Linux) | None |
+
+Every record is passed to `write()` while the command executes, before its reply is sent, so a process crash (`kill -9`, a segfault) loses nothing acknowledged under any policy; the policies differ only on power loss or a kernel crash.
+
+What the tests prove:
+
+- `tests/test_crash_recovery.cpp` kills the server with SIGKILL at random moments during writes, SAVE and BGSAVE, restarts it, and compares the recovered data with a model of every acknowledged write. CI runs 25 iterations; a 200-iteration run (seed 20261208) recovered all 1,685 acknowledged writes.
+- `tests/test_integration_persistence.cpp` forces the dangerous interleavings with crash hooks (between snapshot rename and segment cleanup, during BGSAVE), and checks torn-tail truncation, damage in older segments, snapshot CRC failures and overlapping BGSAVE refusal.
+- Not tested: real power loss. Directory fsyncs after rename, segment creation and deletion are in place (F17), but nothing in this repository can simulate a power cut.
+
+## Replication
+
+A follower connects with `--replicaof HOST PORT` or `REPLICAOF HOST PORT` and performs the Redis handshake: `PING`, `REPLCONF listening-port`, `PSYNC ? -1`. The leader replies `+FULLRESYNC <replid> <offset>`, sends a snapshot built in memory, and from then on streams every write exactly as it was appended to its own AOF. Leader and follower exchange `PING` and `REPLCONF ACK <offset>` once a second, so `ROLE` and `INFO replication` report link state, offsets and per-replica lag.
+
+Consistency model: asynchronous. The leader replies to the client before the follower has the write, so a leader crash can lose writes that the follower never received. The follower applies writes in the leader's order, starting from a snapshot that is consistent with the stream (both are produced inside a single command on a single thread, so no write can fall between them). Followers reject writes with `-READONLY`, serve reads even while the link is down, and keep their own AOF and snapshot. `REPLICAOF NO ONE` promotes a follower.
+
+Known limitations: every reconnect is a full resync (there is no backlog and no partial resync); no chained replicas, no `WAIT`, no automatic failover; keys expire independently on each node, so clock skew between machines can make a key disappear at slightly different times; a replica that falls more than 256 MB behind is disconnected and resyncs.
+
+Tests R1 to R8 and R10 in `tests/test_integration_replication.cpp` start two real server processes each: streaming of all four types, initial sync with TTLs, read-only enforcement, TTL propagation, `kill -9` of the follower and of the leader with automatic recovery, promotion, failed and no-op commands not reaching the stream, and `ROLE`/`INFO`. They passed 20 consecutive runs.
+
+## Testing
+
+| Layer | What it covers |
+|---|---|
+| Unit | Parser (randomized byte splits of mixed RESP and inline pipelines), each store, skiplist ranks, TTL edge cases, snapshot images, every command's exact reply |
+| Model-based | 20 seeds x 100,000 random commands against a reference model, with the one-type-per-key invariant checked after every step |
+| Differential | `scripts/differential_test.py` sends the same random command stream to respstore and to a real `redis-server` and compares every reply (CI runs 3 seeds; 10 seeds x 20,000 commands matched Redis 7.0.15 locally) |
+| Integration | Real processes over TCP: large replies and backpressure, client limits, persistence and crash hooks, AOF contents, replication, `redis-cli` and `redis-benchmark` |
+| Crash | Randomized SIGKILL during writes, SAVE and BGSAVE |
+
+Run them:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+ctest --test-dir build --output-on-failure
+
+# AddressSanitizer + UndefinedBehaviorSanitizer
+cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DRESPSTORE_SANITIZE=ON && cmake --build build-asan -j
+ctest --test-dir build-asan --output-on-failure
+
+# Longer crash run
+RESPSTORE_CRASH_ITERATIONS=200 ./build/test_crash_recovery
+
+# Differential test against a real redis-server on PATH
+python3 scripts/differential_test.py --respstore build/respstore --steps 20000 --seed 1
+```
+
+CI (GitHub Actions) runs the suite in Release and Debug, again under ASan and UBSan, and the differential test.
+
+Bugs found in the original version, with their root causes, fixes and regression tests, are listed in [docs/BUGS.md](docs/BUGS.md).
+
+## Benchmarks
+
+<!-- BENCH -->
+
+## Known limitations and non-goals
+
+- One thread, so one core. Long commands block other clients.
+- One database (`SELECT 0` only). No pub/sub, transactions (`MULTI`), Lua scripting, cluster mode, eviction policies (`maxmemory`), ACLs or TLS.
+- `CONFIG` is read-only; settings are command-line flags.
+- Replication is full-resync only; see Replication.
+- The snapshot format writes integers in host byte order and assumes a little-endian machine; it is not compatible with Redis RDB files.
+- Commands accept the options listed above, not every option Redis has (for example `ZADD` has no `NX`/`GT`/`CH` flags).
+
+## Roadmap
+
+- Partial resynchronization with a replication backlog, so a short disconnect does not cost a full snapshot.
+- Hash-slot sharding as a step toward cluster mode.
+- More types and commands: sets, streams, `SCAN`, `MULTI`/`EXEC`.
+- Multithreaded I/O: parse and write replies on worker threads while command execution stays on one thread, as Redis 6 does.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
