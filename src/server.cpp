@@ -77,6 +77,16 @@ bool Server::setup_listen_socket()
         std::perror("bind");
         return false;
     }
+    if (port_ == 0)
+    {
+        // Port 0 asks the kernel for a free ephemeral port; read back which
+        // one it picked so port() reports something a client can use.
+        socklen_t len = sizeof(addr);
+        if (getsockname(listen_fd_, reinterpret_cast<sockaddr *>(&addr), &len) == 0)
+        {
+            port_ = ntohs(addr.sin_port);
+        }
+    }
     if (listen(listen_fd_, 16) < 0)
     {
         std::perror("listen");

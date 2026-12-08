@@ -29,6 +29,11 @@ public:
 
     long timer_tick_count() const { return timer_tick_count_; }
 
+    // The port actually bound. Equal to the constructor argument, except
+    // when that was 0 (kernel-chosen ephemeral port, used by tests), in
+    // which case this reports the real port once the socket is bound.
+    int port() const { return port_; }
+
     // Closes every fd this process holds open for networking/eventing --
     // epoll_fd_, timer_fd_, listen_fd_, and every currently-connected
     // client fd. Meant to be called immediately after fork(), in the

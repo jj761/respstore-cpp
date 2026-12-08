@@ -3,7 +3,23 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 project(respstore VERSION 0.1 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-add_compile_options(-Wall -Wextra)
+
+# A plain "cmake -S . -B build" used to produce an unoptimized build with no
+# -O flag at all. Default to Release so benchmarks and casual runs are
+# representative; pass -DCMAKE_BUILD_TYPE=Debug explicitly for debugging.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+add_compile_options(-Wall -Wextra -Wshadow)
+
+# ASan + UBSan build: cmake -S . -B build-asan -DRESPSTORE_SANITIZE=ON
+option(RESPSTORE_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+if(RESPSTORE_SANITIZE)
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined)
+    add_link_options(-fsanitize=address,undefined)
+endif()
+
 add_library(respstore_core
     src/resp_parser.cpp
     src/server.cpp
@@ -19,34 +35,38 @@ add_library(respstore_core
 target_include_directories(respstore_core PUBLIC src)
 add_executable(respstore src/main.cpp)
 target_link_libraries(respstore PRIVATE respstore_core)
+
 enable_testing()
-add_executable(test_resp_parser tests/test_resp_parser.cpp)
-target_link_libraries(test_resp_parser PRIVATE respstore_core)
-add_test(NAME resp_parser COMMAND test_resp_parser)
-add_executable(test_datastore tests/test_datastore.cpp)
-target_link_libraries(test_datastore PRIVATE respstore_core)
-add_test(NAME datastore COMMAND test_datastore)
-add_executable(test_server tests/test_server.cpp)
-target_link_libraries(test_server PRIVATE respstore_core)
-add_test(NAME server COMMAND test_server)
-add_executable(test_hash_store tests/test_hash_store.cpp)
-target_link_libraries(test_hash_store PRIVATE respstore_core)
-add_test(NAME hash_store COMMAND test_hash_store)
-add_executable(test_list_store tests/test_list_store.cpp)
-target_link_libraries(test_list_store PRIVATE respstore_core)
-add_test(NAME list_store COMMAND test_list_store)
-add_executable(test_skiplist tests/test_skiplist.cpp)
-target_link_libraries(test_skiplist PRIVATE respstore_core)
-add_test(NAME skiplist COMMAND test_skiplist)
-add_executable(test_zset_store tests/test_zset_store.cpp)
-target_link_libraries(test_zset_store PRIVATE respstore_core)
-add_test(NAME zset_store COMMAND test_zset_store)
-add_executable(test_hash_store_ttl tests/test_hash_store_ttl.cpp)
-target_link_libraries(test_hash_store_ttl PRIVATE respstore_core)
-add_test(NAME hash_store_ttl COMMAND test_hash_store_ttl)
-add_executable(test_list_store_ttl tests/test_list_store_ttl.cpp)
-target_link_libraries(test_list_store_ttl PRIVATE respstore_core)
-add_test(NAME list_store_ttl COMMAND test_list_store_ttl)
-add_executable(test_zset_store_ttl tests/test_zset_store_ttl.cpp)
-target_link_libraries(test_zset_store_ttl PRIVATE respstore_core)
-add_test(NAME zset_store_ttl COMMAND test_zset_store_ttl)
+
+# Unit tests: one executable per area, linked against the core library and
+# calling execute_command()/the stores directly (no sockets, no AOF).
+function(respstore_unit_test name)
+    add_executable(test_${name} tests/test_${name}.cpp)
+    target_include_directories(test_${name} PRIVATE tests)
+    target_link_libraries(test_${name} PRIVATE respstore_core)
+    add_test(NAME ${name} COMMAND test_${name})
+endfunction()
+
+respstore_unit_test(resp_parser)
+respstore_unit_test(datastore)
+respstore_unit_test(server)
+respstore_unit_test(hash_store)
+respstore_unit_test(list_store)
+respstore_unit_test(skiplist)
+respstore_unit_test(zset_store)
+respstore_unit_test(hash_store_ttl)
+respstore_unit_test(list_store_ttl)
+respstore_unit_test(zset_store_ttl)
+
+# Integration tests: start the real respstore binary as a child process and
+# talk to it over TCP (see tests/test_util.h ServerProcess/RespClient).
+function(respstore_integration_test name)
+    add_executable(test_${name} tests/test_${name}.cpp)
+    target_include_directories(test_${name} PRIVATE tests)
+    target_compile_definitions(test_${name} PRIVATE RESPSTORE_BINARY="$<TARGET_FILE:respstore>")
+    add_dependencies(test_${name} respstore)
+    add_test(NAME ${name} COMMAND test_${name})
+    set_tests_properties(${name} PROPERTIES LABELS integration TIMEOUT 300)
+endfunction()
+
+respstore_integration_test(integration_basic)
