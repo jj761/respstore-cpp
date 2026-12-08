@@ -1,3 +1,4 @@
+#include "test_util.h"
 #include "datastore/list_store.h"
 
 #include <cstdio>
@@ -6,22 +7,7 @@
 namespace
 {
 
-    int g_total = 0;
-    int g_passed = 0;
 
-    void check(bool condition, const std::string &test_name)
-    {
-        ++g_total;
-        if (condition)
-        {
-            ++g_passed;
-            std::printf("[PASS] %s\n", test_name.c_str());
-        }
-        else
-        {
-            std::printf("[FAIL] %s\n", test_name.c_str());
-        }
-    }
 
     void test_exists()
     {
@@ -153,6 +139,5 @@ int main()
     test_push_onto_expired_key_starts_fresh_without_ttl();
     test_del_removes_even_with_ttl_set();
 
-    std::printf("\n%d/%d checks passed\n", g_passed, g_total);
-    return g_passed == g_total ? 0 : 1;
+    return test_summary();
 }

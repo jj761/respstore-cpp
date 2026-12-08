@@ -1,3 +1,4 @@
+#include "test_util.h"
 #include "datastore/zset_store.h"
 #include <iostream>
 #include <string>
@@ -9,22 +10,7 @@
 namespace
 {
 
-    int g_total = 0;
-    int g_passed = 0;
 
-    void check(bool cond, const std::string &label)
-    {
-        ++g_total;
-        if (cond)
-        {
-            ++g_passed;
-            std::cout << "[PASS] " << label << "\n";
-        }
-        else
-        {
-            std::cout << "[FAIL] " << label << "\n";
-        }
-    }
 
     void test_zadd_basic()
     {
@@ -414,6 +400,5 @@ int main()
     test_zrem_large_scale_matches_manual_tracking();
     test_large_scale_1000_members();
 
-    std::cout << g_passed << "/" << g_total << " checks passed\n";
-    return (g_passed == g_total) ? 0 : 1;
+    return test_summary();
 }

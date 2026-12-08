@@ -1,3 +1,4 @@
+#include "test_util.h"
 #include "resp_parser.h"
 
 #include <cstdio>
@@ -8,27 +9,12 @@
 namespace
 {
 
-    int g_failures = 0;
-    int g_total = 0;
 
     // Deliberate deviation from "plain asserts": a bare assert() aborts on the
     // first failure and prints nothing useful about which case broke. This
     // records a pass/fail per case, prints both, and lets the whole suite run
     // so one failure doesn't hide the next -- more informative for the same
     // "no external framework" constraint.
-    void check(bool condition, const std::string &test_name)
-    {
-        g_total++;
-        if (condition)
-        {
-            std::printf("[PASS] %s\n", test_name.c_str());
-        }
-        else
-        {
-            std::printf("[FAIL] %s\n", test_name.c_str());
-            g_failures++;
-        }
-    }
 
     bool commands_equal(const std::vector<std::string> &a, const std::vector<std::string> &b)
     {
@@ -206,7 +192,5 @@ int main()
     test_mismatched_bulk_length();
     test_genuinely_incomplete_is_not_an_error();
 
-    std::printf("\n%d/%d checks passed\n", g_total - g_failures, g_total);
-
-    return g_failures == 0 ? 0 : 1;
+    return test_summary();
 }

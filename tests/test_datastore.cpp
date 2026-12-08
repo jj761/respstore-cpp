@@ -1,3 +1,4 @@
+#include "test_util.h"
 #include "command_dispatch.h"
 #include "resp_parser.h"
 
@@ -10,22 +11,7 @@
 namespace
 {
 
-    int g_total = 0;
-    int g_passed = 0;
 
-    void check(bool condition, const std::string &test_name)
-    {
-        ++g_total;
-        if (condition)
-        {
-            ++g_passed;
-            std::printf("[PASS] %s\n", test_name.c_str());
-        }
-        else
-        {
-            std::printf("[FAIL] %s\n", test_name.c_str());
-        }
-    }
 
     std::string run(ClientConnection &conn, const std::vector<std::string> &args)
     {
@@ -173,6 +159,5 @@ int main()
     test_del_exists();
     test_unknown_command();
 
-    std::printf("\n%d/%d checks passed\n", g_passed, g_total);
-    return g_passed == g_total ? 0 : 1;
+    return test_summary();
 }
