@@ -6,6 +6,7 @@
 
 #include <arpa/inet.h>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
@@ -106,7 +107,11 @@ bool Server::setup_listen_socket()
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
+    if (inet_pton(AF_INET, bind_address_.c_str(), &addr.sin_addr) != 1)
+    {
+        std::fprintf(stderr, "invalid --bind address: %s\n", bind_address_.c_str());
+        return false;
+    }
     addr.sin_port = htons(static_cast<uint16_t>(port_));
 
     if (bind(listen_fd_, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0)
@@ -275,6 +280,16 @@ void Server::accept_new_connection()
             close(client_fd);
             continue;
         }
+        ++total_connections_;
+        if (clients_.size() >= max_clients_)
+        {
+            // Same behavior as Redis: tell the client why, then close.
+            static const char kFull[] = "-ERR max number of clients reached\r\n";
+            send(client_fd, kFull, sizeof(kFull) - 1, MSG_NOSIGNAL);
+            close(client_fd);
+            ++rejected_connections_;
+            continue;
+        }
         // Replies are written in one burst per event-loop pass, so Nagle's
         // algorithm only adds latency (it would hold back a small reply
         // waiting for the ACK of the previous one).
@@ -363,6 +378,13 @@ bool Server::read_input(ClientConnection &conn)
         {
             conn.read_buffer.append(recv_buf, static_cast<size_t>(n));
             total += static_cast<size_t>(n);
+            if (conn.read_buffer.size() > kMaxQueryBuffer)
+            {
+                std::fprintf(stderr, "closing client fd=%d: query buffer exceeded %zu bytes\n", conn.fd,
+                             kMaxQueryBuffer);
+                close_client(conn.fd);
+                return false;
+            }
             continue;
         }
         if (n == 0)
@@ -523,11 +545,32 @@ void Server::handle_timer_tick()
     replication_cron();
 }
 
+// Active expiry. Lazy expiry alone never frees a key that nobody reads
+// again, so on every tick each store sweeps a bounded slice of its table
+// (expire_some resumes where the previous call stopped). Like Redis, keep
+// going while more than a quarter of what was examined had expired (there
+// is probably more to reclaim), but never for longer than the time budget,
+// so the sweep cannot stall the event loop.
 void Server::active_expire_cycle()
 {
-    // Intentional no-op -- see handover doc. Lazy expiry (find_valid) is
-    // the only expiry mechanism implemented as of Phase 3. Wire in a real
-    // sweep here if/when that becomes necessary.
+    auto start = std::chrono::steady_clock::now();
+    while (true)
+    {
+        size_t examined = 0, erased = 0, ex = 0;
+        erased += g_string_store.expire_some(kExpireSampleBudget, ex);
+        examined += ex;
+        erased += g_hash_store.expire_some(kExpireSampleBudget, ex);
+        examined += ex;
+        erased += g_list_store.expire_some(kExpireSampleBudget, ex);
+        examined += ex;
+        erased += g_zset_store.expire_some(kExpireSampleBudget, ex);
+        examined += ex;
+        if (examined == 0 || erased * 4 <= examined)
+            break;
+        auto spent = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
+        if (spent.count() >= kExpireTimeBudgetUs)
+            break;
+    }
 }
 
 void Server::close_client(int fd)

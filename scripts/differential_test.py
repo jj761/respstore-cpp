@@ -5,6 +5,10 @@ redis-server and against respstore, and compare every reply.
 Standard library only (raw sockets + a tiny RESP2 parser), so it needs no
 pip install. Starts both servers itself on scratch ports in a temp dir.
 
+Known, intended differences (kept out of the command stream):
+  - SELECT n for n != 0: respstore has a single keyspace (database 0 only).
+  - Score formatting in Redis < 7.2 (see normalize()).
+
 usage: scripts/differential_test.py [--respstore build/respstore]
                                     [--redis redis-server] [--steps N] [--seed S]
 """
@@ -142,7 +146,18 @@ def random_command(rng):
         ("ZRANGE", k, i1, i2, "WITHSCORES"),
         ("ECHO", v),
         ("PING",),
+        ("INCRBY", k, rng.choice(["5", "-3", "abc", "07", "9223372036854775807"])),
+        ("DECRBY", k, rng.choice(["2", "-9223372036854775808", "x"])),
+        ("MSET", k, v, rng.choice(KEYS), v),
+        ("MGET", k, rng.choice(KEYS), rng.choice(KEYS)),
+        ("HLEN", k),
+        ("ZCARD", k),
+        ("DBSIZE",),
+        ("KEYS", rng.choice(["*", "k[0-2]", "k?", "x*", "k[^1]"])),
+        ("SELECT", rng.choice(["0", "x"])),
     ]
+    if rng.random() < 0.002:
+        return ("FLUSHALL",)
     return rng.choice(choices)
 
 
@@ -164,6 +179,8 @@ def normalize(cmd, reply):
         return (kind, as_score(value))
     if cmd[0] == "ZRANGE" and kind == "array":
         return (kind, [(m[1], as_score(sc[1])) for m, sc in zip(value[0::2], value[1::2])])
+    if cmd[0] == "KEYS" and kind == "array":
+        return (kind, sorted(value))
     if cmd[0] == "HGETALL" and kind == "array":
         pairs = sorted(zip(value[0::2], value[1::2]))
         return (kind, pairs)

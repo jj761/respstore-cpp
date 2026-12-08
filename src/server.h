@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <sys/types.h>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -49,6 +50,15 @@ public:
 
     size_t client_count() const { return clients_.size(); }
 
+    // Settings from the command line (call before run()).
+    void set_bind_address(const std::string &addr) { bind_address_ = addr; }
+    void set_max_clients(size_t n) { max_clients_ = n; }
+    const std::string &bind_address() const { return bind_address_; }
+    size_t max_clients() const { return max_clients_; }
+
+    long long total_connections() const { return total_connections_; }
+    long long rejected_connections() const { return rejected_connections_; }
+
     // --- Used by replication.cpp ---------------------------------------------
     // Looks up a connection by fd (nullptr if gone).
     ClientConnection *find_client(int fd);
@@ -78,6 +88,16 @@ public:
     // epoll_wait, after other ready clients had their turn.
     static constexpr size_t kMaxReadPerEvent = 1024 * 1024;
 
+    // A client whose unparsed input grows past this is disconnected (same
+    // as Redis's client-query-buffer-limit). It must exceed the largest
+    // single argument the parser accepts (512 MB).
+    static constexpr size_t kMaxQueryBuffer = 1024ULL * 1024 * 1024;
+
+    // Active expiry: entries examined per store per pass, and the time cap
+    // for one timer tick's worth of sweeping.
+    static constexpr size_t kExpireSampleBudget = 2000;
+    static constexpr long kExpireTimeBudgetUs = 5000;
+
 private:
     bool setup();
     bool setup_listen_socket();
@@ -99,6 +119,10 @@ private:
     void update_interest(ClientConnection &conn);
 
     int port_;
+    std::string bind_address_ = "127.0.0.1";
+    size_t max_clients_ = 10000;
+    long long total_connections_ = 0;
+    long long rejected_connections_ = 0;
     int listen_fd_ = -1;
     int timer_fd_ = -1;
     int epoll_fd_ = -1;

@@ -41,6 +41,173 @@ namespace
         return true;
     }
 
+    // Longest inline command line accepted (Redis uses the same 64 KB).
+    constexpr size_t kMaxInlineLen = 64 * 1024;
+
+    int hex_value(char c)
+    {
+        if (c >= '0' && c <= '9')
+            return c - '0';
+        if (c >= 'a' && c <= 'f')
+            return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F')
+            return c - 'A' + 10;
+        return -1;
+    }
+
+    bool is_space(char c)
+    {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+    }
+
+    // Splits an inline command line into arguments with the same rules as
+    // Redis (sdssplitargs): whitespace separates arguments; "double quotes"
+    // allow \n \r \t \b \a \\ \" and \xHH escapes; 'single quotes' allow \'
+    // only. A closing quote must be followed by whitespace or the end of the
+    // line. Returns false on unbalanced quotes.
+    bool split_inline_args(const std::string &line, std::vector<std::string> &out)
+    {
+        size_t i = 0;
+        const size_t n = line.size();
+        while (true)
+        {
+            while (i < n && is_space(line[i]))
+                ++i;
+            if (i >= n)
+                return true;
+
+            std::string arg;
+            bool in_double = false;
+            bool in_single = false;
+            bool done = false;
+            while (!done)
+            {
+                if (in_double)
+                {
+                    if (i >= n)
+                        return false; // unterminated
+                    char c = line[i];
+                    if (c == '\\' && i + 3 < n && line[i + 1] == 'x' && hex_value(line[i + 2]) >= 0 &&
+                        hex_value(line[i + 3]) >= 0)
+                    {
+                        arg += static_cast<char>(hex_value(line[i + 2]) * 16 + hex_value(line[i + 3]));
+                        i += 4;
+                        continue;
+                    }
+                    if (c == '\\' && i + 1 < n)
+                    {
+                        char e = line[i + 1];
+                        switch (e)
+                        {
+                        case 'n':
+                            arg += '\n';
+                            break;
+                        case 'r':
+                            arg += '\r';
+                            break;
+                        case 't':
+                            arg += '\t';
+                            break;
+                        case 'b':
+                            arg += '\b';
+                            break;
+                        case 'a':
+                            arg += '\a';
+                            break;
+                        default:
+                            arg += e;
+                            break;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if (c == '"')
+                    {
+                        if (i + 1 < n && !is_space(line[i + 1]))
+                            return false; // closing quote must end the argument
+                        ++i;
+                        done = true;
+                        continue;
+                    }
+                    arg += c;
+                    ++i;
+                }
+                else if (in_single)
+                {
+                    if (i >= n)
+                        return false;
+                    char c = line[i];
+                    if (c == '\\' && i + 1 < n && line[i + 1] == '\'')
+                    {
+                        arg += '\'';
+                        i += 2;
+                        continue;
+                    }
+                    if (c == '\'')
+                    {
+                        if (i + 1 < n && !is_space(line[i + 1]))
+                            return false;
+                        ++i;
+                        done = true;
+                        continue;
+                    }
+                    arg += c;
+                    ++i;
+                }
+                else
+                {
+                    if (i >= n || is_space(line[i]))
+                    {
+                        done = true;
+                        continue;
+                    }
+                    char c = line[i];
+                    if (c == '"')
+                        in_double = true;
+                    else if (c == '\'')
+                        in_single = true;
+                    else
+                        arg += c;
+                    ++i;
+                }
+            }
+            out.push_back(std::move(arg));
+        }
+    }
+
+    // Inline command (telnet / nc style): one line of space-separated
+    // arguments ended by LF (an optional CR before it is dropped). Empty
+    // lines are skipped, as Redis does.
+    ParseOutcome parse_inline(ClientConnection &conn)
+    {
+        while (true)
+        {
+            const std::string &buf = conn.read_buffer;
+            size_t nl = buf.find('\n');
+            if (nl == std::string::npos)
+            {
+                if (buf.size() > kMaxInlineLen)
+                    return {ParseResult::ProtocolError, {}, "too big inline request"};
+                return {ParseResult::Incomplete, {}, {}};
+            }
+            size_t end = nl;
+            if (end > 0 && buf[end - 1] == '\r')
+                --end;
+            std::string line = buf.substr(0, end);
+            std::vector<std::string> args;
+            if (!split_inline_args(line, args))
+                return {ParseResult::ProtocolError, {}, "unbalanced quotes in request"};
+            conn.read_buffer.erase(0, nl + 1);
+            conn.parse_cursor = 0;
+            if (!args.empty())
+                return {ParseResult::Complete, std::move(args), {}};
+            if (conn.read_buffer.empty())
+                return {ParseResult::Incomplete, {}, {}};
+            if (conn.read_buffer[0] == '*')
+                return {ParseResult::Incomplete, {}, {}}; // let the caller parse RESP next
+        }
+    }
+
 } // namespace
 
 ParseOutcome try_parse_one_command(ClientConnection &conn)
@@ -55,7 +222,14 @@ ParseOutcome try_parse_one_command(ClientConnection &conn)
     }
     if (buf[pos] != '*')
     {
-        return {ParseResult::ProtocolError, {}, "expected '*' to start a command array"};
+        // Anything that does not start with '*' is an inline command (F16).
+        if (pos != 0)
+            return {ParseResult::ProtocolError, {}, "expected '*' to start a command array"};
+        ParseOutcome inline_outcome = parse_inline(conn);
+        if (inline_outcome.result == ParseResult::Incomplete && !conn.read_buffer.empty() &&
+            conn.read_buffer[0] == '*')
+            return try_parse_one_command(conn); // empty lines skipped, a RESP command follows
+        return inline_outcome;
     }
 
     size_t header_end = find_crlf(buf, pos + 1);

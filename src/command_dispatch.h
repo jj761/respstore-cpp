@@ -46,7 +46,17 @@ struct CommandSpec
 {
     CommandHandler handler;
     bool is_write; // refused with -READONLY on a replica (see replication.h)
+    // Reported by COMMAND, in Redis's convention: arity N > 0 means exactly
+    // N words including the name, -N means at least N. first_key/last_key/
+    // key_step locate the key arguments (last_key -1 = the last argument).
+    int arity;
+    int first_key;
+    int last_key;
+    int key_step;
 };
+
+// Commands executed since startup (INFO stats).
+long long total_commands_processed();
 
 // Looks up args[0] (case-insensitively) and invokes the matching handler,
 // writing the RESP-encoded reply into conn.write_buffer. Unknown commands

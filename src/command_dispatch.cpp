@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <malloc.h>
 #include <optional>
 #include <string_view>
 #include <sys/types.h>
@@ -972,6 +973,392 @@ namespace
         }
     }
 
+
+    // --- WP6: commands for redis-cli / redis-benchmark compatibility --------
+
+    const std::unordered_map<std::string, CommandSpec> &command_table();
+
+    long long g_commands_processed = 0;
+
+    // Glob matching with Redis's rules (stringmatchlen): * ? [abc] [^a] [a-z]
+    // and \ to escape. Iterative with single-star backtracking, so a hostile
+    // pattern cannot make it exponential.
+    bool glob_match(const std::string &pat, const std::string &str, bool nocase = false)
+    {
+        auto lower = [nocase](char c)
+        { return nocase ? static_cast<char>(std::tolower(static_cast<unsigned char>(c))) : c; };
+        size_t p = 0, s = 0;
+        size_t star_p = std::string::npos, star_s = 0;
+        while (s < str.size())
+        {
+            bool matched = false;
+            size_t next_p = p;
+            if (p < pat.size())
+            {
+                char pc = pat[p];
+                if (pc == '*')
+                {
+                    star_p = p++;
+                    star_s = s;
+                    continue;
+                }
+                if (pc == '?')
+                {
+                    matched = true;
+                    next_p = p + 1;
+                }
+                else if (pc == '[')
+                {
+                    size_t q = p + 1;
+                    bool negate = q < pat.size() && pat[q] == '^';
+                    if (negate)
+                        ++q;
+                    bool hit = false;
+                    while (q < pat.size() && pat[q] != ']')
+                    {
+                        if (pat[q] == '\\' && q + 1 < pat.size())
+                        {
+                            hit = hit || lower(pat[q + 1]) == lower(str[s]);
+                            q += 2;
+                        }
+                        else if (q + 2 < pat.size() && pat[q + 1] == '-' && pat[q + 2] != ']')
+                        {
+                            char lo = lower(pat[q]), hi = lower(pat[q + 2]);
+                            if (lo > hi)
+                                std::swap(lo, hi);
+                            char c = lower(str[s]);
+                            hit = hit || (c >= lo && c <= hi);
+                            q += 3;
+                        }
+                        else
+                        {
+                            hit = hit || lower(pat[q]) == lower(str[s]);
+                            ++q;
+                        }
+                    }
+                    matched = negate ? !hit : hit;
+                    next_p = q < pat.size() ? q + 1 : q; // past ']'
+                }
+                else if (pc == '\\' && p + 1 < pat.size())
+                {
+                    matched = lower(pat[p + 1]) == lower(str[s]);
+                    next_p = p + 2;
+                }
+                else
+                {
+                    matched = lower(pc) == lower(str[s]);
+                    next_p = p + 1;
+                }
+            }
+            if (matched)
+            {
+                p = next_p;
+                ++s;
+                continue;
+            }
+            if (star_p == std::string::npos)
+                return false;
+            p = star_p + 1; // let the last '*' absorb one more character
+            s = ++star_s;
+        }
+        while (p < pat.size() && pat[p] == '*')
+            ++p;
+        return p == pat.size();
+    }
+
+    void cmd_incrby(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx)
+    {
+        if (args.size() != 3)
+        {
+            send_wrong_arity(conn, "incrby");
+            return;
+        }
+        long long delta = 0;
+        if (!parse_strict_ll(args[2], delta))
+        {
+            send_error(conn, kNotInteger);
+            return;
+        }
+        incr_generic(conn, args, ctx, delta);
+    }
+
+    void cmd_decrby(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx)
+    {
+        if (args.size() != 3)
+        {
+            send_wrong_arity(conn, "decrby");
+            return;
+        }
+        long long delta = 0;
+        if (!parse_strict_ll(args[2], delta))
+        {
+            send_error(conn, kNotInteger);
+            return;
+        }
+        if (delta == std::numeric_limits<long long>::min())
+        {
+            send_error(conn, "ERR decrement would overflow");
+            return;
+        }
+        incr_generic(conn, args, ctx, -delta);
+    }
+
+    // MSET k v [k v ...]: like SET for each pair (overwrites any type,
+    // clears any TTL). Logged as sent: replaying it gives the same result.
+    void cmd_mset(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx)
+    {
+        if (args.size() < 3 || args.size() % 2 == 0)
+        {
+            send_wrong_arity(conn, "mset");
+            return;
+        }
+        for (size_t i = 1; i + 1 < args.size(); i += 2)
+        {
+            if (find_key_type(args[i]) != KeyType::String)
+                delete_key(args[i]);
+            g_string_store.set(args[i], args[i + 1]);
+        }
+        ctx.dirty();
+        send_simple(conn, "OK");
+    }
+
+    // MGET: nil for a missing key and for a key of another type (no
+    // WRONGTYPE, as in Redis).
+    void cmd_mget(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
+    {
+        if (args.size() < 2)
+        {
+            send_wrong_arity(conn, "mget");
+            return;
+        }
+        conn.write_buffer += "*" + std::to_string(args.size() - 1) + "\r\n";
+        std::string value;
+        for (size_t i = 1; i < args.size(); ++i)
+        {
+            if (g_string_store.get(args[i], value))
+                send_bulk(conn, value);
+            else
+                send_null_bulk(conn);
+        }
+    }
+
+    void cmd_hlen(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
+    {
+        if (args.size() != 2)
+        {
+            send_wrong_arity(conn, "hlen");
+            return;
+        }
+        if (reject_wrong_type(conn, args[1], KeyType::Hash))
+            return;
+        send_integer(conn, g_hash_store.hlen(args[1]));
+    }
+
+    void cmd_zcard(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
+    {
+        if (args.size() != 2)
+        {
+            send_wrong_arity(conn, "zcard");
+            return;
+        }
+        if (reject_wrong_type(conn, args[1], KeyType::Zset))
+            return;
+        send_integer(conn, g_zset_store.zcard(args[1]));
+    }
+
+    size_t keyspace_size()
+    {
+        return g_string_store.size() + g_hash_store.size() + g_list_store.size() + g_zset_store.size();
+    }
+
+    void cmd_dbsize(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
+    {
+        if (args.size() != 1)
+        {
+            send_wrong_arity(conn, "dbsize");
+            return;
+        }
+        send_integer(conn, static_cast<long long>(keyspace_size()));
+    }
+
+    // FLUSHALL [ASYNC|SYNC]: both run synchronously here. Logged without
+    // the option.
+    void cmd_flushall(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &ctx)
+    {
+        if (args.size() > 2)
+        {
+            send_error(conn, "ERR syntax error");
+            return;
+        }
+        if (args.size() == 2)
+        {
+            std::string opt = to_upper(args[1]);
+            if (opt != "ASYNC" && opt != "SYNC")
+            {
+                send_error(conn, "ERR syntax error");
+                return;
+            }
+        }
+        g_string_store.clear();
+        g_hash_store.clear();
+        g_list_store.clear();
+        g_zset_store.clear();
+        ctx.log({"FLUSHALL"});
+        send_simple(conn, "OK");
+    }
+
+    // KEYS pattern: a linear scan of the whole keyspace, like Redis. Fine
+    // for debugging and small datasets; blocks the server on large ones.
+    void cmd_keys(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
+    {
+        if (args.size() != 2)
+        {
+            send_wrong_arity(conn, "keys");
+            return;
+        }
+        std::vector<std::string> all;
+        g_string_store.collect_keys(all);
+        g_hash_store.collect_keys(all);
+        g_list_store.collect_keys(all);
+        g_zset_store.collect_keys(all);
+        std::vector<std::string> matched;
+        bool match_all = args[1] == "*";
+        for (auto &k : all)
+            if (match_all || glob_match(args[1], k))
+                matched.push_back(std::move(k));
+        send_array(conn, matched);
+    }
+
+    // SELECT: there is a single keyspace, so only database 0 exists.
+    void cmd_select(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
+    {
+        if (args.size() != 2)
+        {
+            send_wrong_arity(conn, "select");
+            return;
+        }
+        long long db = 0;
+        if (!parse_strict_ll(args[1], db))
+        {
+            send_error(conn, kNotInteger);
+            return;
+        }
+        if (db != 0)
+        {
+            send_error(conn, "ERR DB index is out of range");
+            return;
+        }
+        send_simple(conn, "OK");
+    }
+
+    // QUIT: reply, then close once the reply is sent; anything the client
+    // pipelined after QUIT is ignored.
+    void cmd_quit(ClientConnection &conn, const std::vector<std::string> &, CommandContext &)
+    {
+        send_simple(conn, "OK");
+        conn.close_after_flush = true;
+    }
+
+    void append_command_entry(std::string &out, const std::string &name, const CommandSpec &spec)
+    {
+        out += "*6\r\n";
+        out += encode_bulk_string(to_lower(name));
+        out += encode_integer(spec.arity);
+        out += spec.is_write ? "*1\r\n+write\r\n" : "*1\r\n+readonly\r\n";
+        out += encode_integer(spec.first_key);
+        out += encode_integer(spec.last_key);
+        out += encode_integer(spec.key_step);
+    }
+
+    // COMMAND [COUNT | DOCS | INFO name...]: enough for redis-cli, which asks
+    // for COMMAND DOCS at startup and falls back to its built-in help when
+    // the list is empty.
+    void cmd_command(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
+    {
+        const auto &table = command_table();
+        if (args.size() == 1)
+        {
+            conn.write_buffer += "*" + std::to_string(table.size()) + "\r\n";
+            for (const auto &kv : table)
+                append_command_entry(conn.write_buffer, kv.first, kv.second);
+            return;
+        }
+        std::string sub = to_upper(args[1]);
+        if (sub == "COUNT" && args.size() == 2)
+        {
+            send_integer(conn, static_cast<long long>(table.size()));
+            return;
+        }
+        if (sub == "DOCS")
+        {
+            conn.write_buffer += "*0\r\n";
+            return;
+        }
+        if (sub == "INFO")
+        {
+            conn.write_buffer += "*" + std::to_string(args.size() - 2) + "\r\n";
+            for (size_t i = 2; i < args.size(); ++i)
+            {
+                auto it = table.find(to_upper(args[i]));
+                if (it == table.end())
+                    conn.write_buffer += "*-1\r\n";
+                else
+                    append_command_entry(conn.write_buffer, it->first, it->second);
+            }
+            return;
+        }
+        send_error(conn, "ERR unknown subcommand '" + args[1] + "'. Try COMMAND HELP.");
+    }
+
+    std::string current_dir()
+    {
+        char buf[4096];
+        return ::getcwd(buf, sizeof(buf)) != nullptr ? std::string(buf) : std::string();
+    }
+
+    // CONFIG GET pattern: read-only view of the settings that exist here.
+    void cmd_config(ClientConnection &conn, const std::vector<std::string> &args, CommandContext &)
+    {
+        std::string sub = to_upper(args[1]);
+        if (sub == "GET")
+        {
+            if (args.size() != 3)
+            {
+                send_wrong_arity(conn, "config|get");
+                return;
+            }
+            const char *policy = aof_fsync_policy() == AofFsyncPolicy::Always     ? "always"
+                                 : aof_fsync_policy() == AofFsyncPolicy::EverySec ? "everysec"
+                                                                                  : "no";
+            std::vector<std::pair<std::string, std::string>> params = {
+                {"appendfsync", policy},
+                {"appendonly", "yes"},
+                {"bind", g_server != nullptr ? g_server->bind_address() : "127.0.0.1"},
+                {"databases", "1"},
+                {"dir", current_dir()},
+                {"maxclients", std::to_string(g_server != nullptr ? g_server->max_clients() : 10000)},
+                {"maxmemory", "0"},
+                {"port", std::to_string(g_server != nullptr ? g_server->port() : 0)},
+                {"save", ""},
+            };
+            std::vector<std::string> out;
+            for (const auto &p : params)
+                if (glob_match(args[2], p.first, /*nocase=*/true))
+                {
+                    out.push_back(p.first);
+                    out.push_back(p.second);
+                }
+            send_array(conn, out);
+            return;
+        }
+        if (sub == "SET" || sub == "RESETSTAT" || sub == "REWRITE")
+        {
+            send_error(conn, "ERR CONFIG " + sub + " is not supported; settings are command-line flags");
+            return;
+        }
+        send_error(conn, "ERR unknown subcommand '" + args[1] + "'. Try CONFIG HELP.");
+    }
+
     // --- Persistence and introspection ------------------------------------------
 
     // SAVE -- synchronous snapshot. Blocks the event loop until the
@@ -1054,6 +1441,18 @@ namespace
             out += "connected_clients:" + std::to_string(g_server ? g_server->client_count() : 0) + "\r\n";
             out += "\r\n";
         }
+        if (wanted("memory"))
+        {
+            struct mallinfo2 mi = mallinfo2();
+            size_t used = mi.uordblks + mi.hblkhd; // heap in use + mmapped blocks
+            char human[32];
+            std::snprintf(human, sizeof(human), "%.2fM", static_cast<double>(used) / (1024.0 * 1024.0));
+            out += "# Memory\r\n";
+            out += "used_memory:" + std::to_string(used) + "\r\n";
+            out += std::string("used_memory_human:") + human + "\r\n";
+            out += "maxmemory:0\r\n";
+            out += "\r\n";
+        }
         if (wanted("persistence"))
         {
             PersistenceInfo p = persistence_info();
@@ -1073,8 +1472,30 @@ namespace
             out += std::string("aof_fsync:") + policy + "\r\n";
             out += "\r\n";
         }
+        if (wanted("stats"))
+        {
+            out += "# Stats\r\n";
+            out += "total_connections_received:" + std::to_string(g_server ? g_server->total_connections() : 0) + "\r\n";
+            out += "total_commands_processed:" + std::to_string(g_commands_processed) + "\r\n";
+            out += "rejected_connections:" + std::to_string(g_server ? g_server->rejected_connections() : 0) + "\r\n";
+            out += "expired_keys:" + std::to_string(expiry::expired_key_count()) + "\r\n";
+            out += "\r\n";
+        }
         if (wanted("replication"))
             out += replication_info_section();
+        if (wanted("keyspace"))
+        {
+            out += "# Keyspace\r\n";
+            size_t keys = keyspace_size();
+            if (keys > 0)
+            {
+                size_t expires = g_string_store.count_with_ttl() + g_hash_store.count_with_ttl() +
+                                 g_list_store.count_with_ttl() + g_zset_store.count_with_ttl();
+                out += "db0:keys=" + std::to_string(keys) + ",expires=" + std::to_string(expires) +
+                       ",avg_ttl=0\r\n";
+            }
+            out += "\r\n";
+        }
         send_bulk(conn, out);
     }
 
@@ -1132,50 +1553,63 @@ namespace
     const std::unordered_map<std::string, CommandSpec> &command_table()
     {
         static const std::unordered_map<std::string, CommandSpec> table = {
-            {"PING", {cmd_ping, false}},
-            {"ECHO", {cmd_echo, false}},
-            {"SET", {cmd_set, true}},
-            {"GET", {cmd_get, false}},
-            {"DEL", {cmd_del, true}},
-            {"EXISTS", {cmd_exists, false}},
-            {"EXPIRE", {cmd_expire, true}},
-            {"PEXPIRE", {cmd_pexpire, true}},
-            {"EXPIREAT", {cmd_expireat, true}},
-            {"PEXPIREAT", {cmd_pexpireat, true}},
-            {"TTL", {cmd_ttl, false}},
-            {"PTTL", {cmd_pttl, false}},
-            {"PERSIST", {cmd_persist, true}},
-            {"TYPE", {cmd_type, false}},
-            {"SAVE", {cmd_save, false}},
-            {"BGSAVE", {cmd_bgsave, false}},
-            {"LASTSAVE", {cmd_lastsave, false}},
-            {"INFO", {cmd_info, false}},
-            {"REPLICAOF", {cmd_replicaof, false}},
-            {"SLAVEOF", {cmd_replicaof, false}},
-            {"PSYNC", {cmd_psync, false}},
-            {"REPLCONF", {cmd_replconf, false}},
-            {"ROLE", {cmd_role, false}},
-            {"INCR", {cmd_incr, true}},
-            {"DECR", {cmd_decr, true}},
-            {"APPEND", {cmd_append, true}},
-            {"STRLEN", {cmd_strlen, false}},
-            {"HSET", {cmd_hset, true}},
-            {"HGET", {cmd_hget, false}},
-            {"HDEL", {cmd_hdel, true}},
-            {"HGETALL", {cmd_hgetall, false}},
-            {"HEXISTS", {cmd_hexists, false}},
-            {"LPUSH", {cmd_lpush, true}},
-            {"RPUSH", {cmd_rpush, true}},
-            {"LPOP", {cmd_lpop, true}},
-            {"RPOP", {cmd_rpop, true}},
-            {"LRANGE", {cmd_lrange, false}},
-            {"LLEN", {cmd_llen, false}},
-            {"ZADD", {cmd_zadd, true}},
-            {"ZSCORE", {cmd_zscore, false}},
-            {"ZRANK", {cmd_zrank, false}},
-            {"ZINCRBY", {cmd_zincrby, true}},
-            {"ZRANGE", {cmd_zrange, false}},
-            {"ZREM", {cmd_zrem, true}},
+            {"PING", {cmd_ping, false, -1, 0, 0, 0}},
+            {"ECHO", {cmd_echo, false, 2, 0, 0, 0}},
+            {"SET", {cmd_set, true, -3, 1, 1, 1}},
+            {"GET", {cmd_get, false, 2, 1, 1, 1}},
+            {"DEL", {cmd_del, true, -2, 1, -1, 1}},
+            {"EXISTS", {cmd_exists, false, -2, 1, -1, 1}},
+            {"EXPIRE", {cmd_expire, true, 3, 1, 1, 1}},
+            {"PEXPIRE", {cmd_pexpire, true, 3, 1, 1, 1}},
+            {"EXPIREAT", {cmd_expireat, true, 3, 1, 1, 1}},
+            {"PEXPIREAT", {cmd_pexpireat, true, 3, 1, 1, 1}},
+            {"TTL", {cmd_ttl, false, 2, 1, 1, 1}},
+            {"PTTL", {cmd_pttl, false, 2, 1, 1, 1}},
+            {"PERSIST", {cmd_persist, true, 2, 1, 1, 1}},
+            {"TYPE", {cmd_type, false, 2, 1, 1, 1}},
+            {"KEYS", {cmd_keys, false, 2, 0, 0, 0}},
+            {"DBSIZE", {cmd_dbsize, false, 1, 0, 0, 0}},
+            {"FLUSHALL", {cmd_flushall, true, -1, 0, 0, 0}},
+            {"SELECT", {cmd_select, false, 2, 0, 0, 0}},
+            {"QUIT", {cmd_quit, false, -1, 0, 0, 0}},
+            {"COMMAND", {cmd_command, false, -1, 0, 0, 0}},
+            {"CONFIG", {cmd_config, false, -2, 0, 0, 0}},
+            {"SAVE", {cmd_save, false, 1, 0, 0, 0}},
+            {"BGSAVE", {cmd_bgsave, false, 1, 0, 0, 0}},
+            {"LASTSAVE", {cmd_lastsave, false, 1, 0, 0, 0}},
+            {"INFO", {cmd_info, false, -1, 0, 0, 0}},
+            {"REPLICAOF", {cmd_replicaof, false, 3, 0, 0, 0}},
+            {"SLAVEOF", {cmd_replicaof, false, 3, 0, 0, 0}},
+            {"PSYNC", {cmd_psync, false, 3, 0, 0, 0}},
+            {"REPLCONF", {cmd_replconf, false, -1, 0, 0, 0}},
+            {"ROLE", {cmd_role, false, 1, 0, 0, 0}},
+            {"INCR", {cmd_incr, true, 2, 1, 1, 1}},
+            {"DECR", {cmd_decr, true, 2, 1, 1, 1}},
+            {"INCRBY", {cmd_incrby, true, 3, 1, 1, 1}},
+            {"DECRBY", {cmd_decrby, true, 3, 1, 1, 1}},
+            {"APPEND", {cmd_append, true, 3, 1, 1, 1}},
+            {"STRLEN", {cmd_strlen, false, 2, 1, 1, 1}},
+            {"MSET", {cmd_mset, true, -3, 1, -1, 2}},
+            {"MGET", {cmd_mget, false, -2, 1, -1, 1}},
+            {"HSET", {cmd_hset, true, -4, 1, 1, 1}},
+            {"HGET", {cmd_hget, false, 3, 1, 1, 1}},
+            {"HDEL", {cmd_hdel, true, -3, 1, 1, 1}},
+            {"HGETALL", {cmd_hgetall, false, 2, 1, 1, 1}},
+            {"HEXISTS", {cmd_hexists, false, 3, 1, 1, 1}},
+            {"HLEN", {cmd_hlen, false, 2, 1, 1, 1}},
+            {"LPUSH", {cmd_lpush, true, -3, 1, 1, 1}},
+            {"RPUSH", {cmd_rpush, true, -3, 1, 1, 1}},
+            {"LPOP", {cmd_lpop, true, -2, 1, 1, 1}},
+            {"RPOP", {cmd_rpop, true, -2, 1, 1, 1}},
+            {"LRANGE", {cmd_lrange, false, 4, 1, 1, 1}},
+            {"LLEN", {cmd_llen, false, 2, 1, 1, 1}},
+            {"ZADD", {cmd_zadd, true, -4, 1, 1, 1}},
+            {"ZSCORE", {cmd_zscore, false, 3, 1, 1, 1}},
+            {"ZRANK", {cmd_zrank, false, 3, 1, 1, 1}},
+            {"ZINCRBY", {cmd_zincrby, true, 4, 1, 1, 1}},
+            {"ZRANGE", {cmd_zrange, false, -4, 1, 1, 1}},
+            {"ZREM", {cmd_zrem, true, -3, 1, 1, 1}},
+            {"ZCARD", {cmd_zcard, false, 2, 1, 1, 1}},
         };
         return table;
     }
@@ -1206,6 +1640,11 @@ void record_write(const std::vector<std::string> &argv)
     replication_feed(argv);
     if (g_write_observer)
         g_write_observer(argv);
+}
+
+long long total_commands_processed()
+{
+    return g_commands_processed;
 }
 
 std::vector<std::string> command_names()
@@ -1242,6 +1681,7 @@ void execute_command(ClientConnection &conn, const std::vector<std::string> &arg
         return;
     }
 
+    ++g_commands_processed;
     CommandContext ctx;
     it->second.handler(conn, args, ctx);
 

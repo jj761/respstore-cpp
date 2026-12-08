@@ -90,8 +90,21 @@ public:
         }
     }
 
-    // Number of entries, including expired ones not yet evicted.
+    // Number of entries, including expired ones not yet evicted (as Redis's
+    // DBSIZE does; the active sweep keeps that window short).
     size_t size() const { return store_.size(); }
+
+    // Entries that carry a TTL (INFO keyspace "expires"). Linear scan: INFO
+    // is not a hot path, and a separate counter would have to be kept in
+    // sync by every store method that touches expires_at.
+    size_t count_with_ttl() const
+    {
+        size_t n = 0;
+        for (const auto &kv : store_)
+            if (kv.second.expires_at.has_value())
+                ++n;
+        return n;
+    }
 
     void clear() { store_.clear(); }
 
@@ -134,6 +147,7 @@ public:
             for (const auto &k : dead)
                 store_.erase(k);
             erased += dead.size();
+            expiry::expired_key_count() += dead.size();
             ++sweep_cursor_;
             ++visited_buckets;
         }
@@ -150,6 +164,7 @@ protected:
         if (expiry::expired(it->second.expires_at))
         {
             store_.erase(it);
+            ++expiry::expired_key_count();
             return nullptr;
         }
         return &it->second;

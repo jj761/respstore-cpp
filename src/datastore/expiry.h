@@ -69,4 +69,12 @@ namespace expiry
     {
         return saturating_add(ms, 500) / 1000;
     }
+
+    // Keys removed because their TTL passed, lazily or by the active sweep
+    // (INFO stats expired_keys). Single-threaded, so a plain counter.
+    inline uint64_t &expired_key_count()
+    {
+        static uint64_t count = 0;
+        return count;
+    }
 } // namespace expiry
