@@ -1,6 +1,7 @@
 #include "test_util.h"
 #include "resp_parser.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -182,6 +183,124 @@ void test_genuinely_incomplete_is_not_an_error()
           "genuinely_incomplete: completed command contents correct");
 }
 
+// Random pipelines of RESP and inline commands, delivered in random byte
+// splits (including one byte at a time and everything at once), must parse
+// to exactly the commands that were sent, in order, with nothing left over.
+static std::string encode_resp(const std::vector<std::string> &args)
+{
+    std::string out = "*" + std::to_string(args.size()) + "\r\n";
+    for (const auto &a : args)
+        out += "$" + std::to_string(a.size()) + "\r\n" + a + "\r\n";
+    return out;
+}
+
+static void test_random_splits()
+{
+    unsigned seed = 12345;
+    auto next = [&seed]()
+    {
+        seed = seed * 1103515245u + 12345u;
+        return (seed >> 16) & 0x7fff;
+    };
+    bool all_ok = true;
+    int commands_checked = 0;
+    for (int round = 0; round < 300 && all_ok; ++round)
+    {
+        std::vector<std::vector<std::string>> sent;
+        std::string wire;
+        int count = 1 + static_cast<int>(next() % 40);
+        for (int i = 0; i < count; ++i)
+        {
+            std::vector<std::string> args;
+            int argc = 1 + static_cast<int>(next() % 4);
+            bool inline_form = next() % 3 == 0;
+            for (int j = 0; j < argc; ++j)
+            {
+                std::string a;
+                int len = static_cast<int>(next() % 12);
+                for (int k = 0; k < len; ++k)
+                {
+                    // Inline arguments: plain printable characters only.
+                    // RESP arguments: any byte, including CR, LF and NUL.
+                    char c = inline_form ? static_cast<char>('a' + next() % 26) : static_cast<char>(next() % 256);
+                    a.push_back(c);
+                }
+                if (inline_form && a.empty())
+                    a = "x";
+                args.push_back(a);
+            }
+            if (inline_form)
+            {
+                std::string line;
+                for (size_t j = 0; j < args.size(); ++j)
+                    line += (j ? " " : "") + args[j];
+                wire += line + (next() % 2 ? "\r\n" : "\n");
+                if (next() % 5 == 0)
+                    wire += "\r\n"; // an empty line, which is skipped
+            }
+            else
+            {
+                wire += encode_resp(args);
+            }
+            sent.push_back(args);
+        }
+
+        ClientConnection conn;
+        std::vector<std::vector<std::string>> got;
+        size_t off = 0;
+        int mode = static_cast<int>(next() % 3); // 0: 1 byte, 1: random chunks, 2: all at once
+        while (off < wire.size() && all_ok)
+        {
+            size_t take = mode == 0 ? 1 : mode == 2 ? wire.size() : 1 + next() % 64;
+            take = std::min(take, wire.size() - off);
+            conn.read_buffer.append(wire, off, take);
+            off += take;
+            while (true)
+            {
+                ParseOutcome o = try_parse_one_command(conn);
+                if (o.result == ParseResult::Incomplete)
+                    break;
+                if (o.result == ParseResult::ProtocolError)
+                {
+                    all_ok = false;
+                    std::printf("round %d: unexpected protocol error: %s\n", round, o.error_message.c_str());
+                    break;
+                }
+                got.push_back(o.command);
+            }
+        }
+        if (all_ok && (got != sent || !conn.read_buffer.empty() || conn.parse_cursor != 0))
+        {
+            all_ok = false;
+            std::printf("round %d: sent %zu commands, parsed %zu, %zu bytes left\n", round, sent.size(), got.size(),
+                        conn.read_buffer.size());
+        }
+        commands_checked += static_cast<int>(sent.size());
+    }
+    check(all_ok, "random_splits: 300 random pipelines (" + std::to_string(commands_checked) +
+                      " commands, RESP and inline) parse exactly, whatever the byte splits");
+}
+
+// A deep pipeline is consumed by advancing the cursor, not by erasing the
+// front of the buffer after every command.
+static void test_cursor_advances()
+{
+    ClientConnection conn;
+    for (int i = 0; i < 3; ++i)
+        conn.read_buffer += encode_resp({"PING"});
+    conn.read_buffer += "*1\r\n$4\r\nPI"; // incomplete tail
+    size_t total = conn.read_buffer.size();
+    ParseOutcome o = try_parse_one_command(conn);
+    check(o.result == ParseResult::Complete && conn.read_buffer.size() == total && conn.parse_cursor == 14,
+          "cursor: a parsed command advances parse_cursor and leaves the buffer in place");
+    bool more = try_parse_one_command(conn).result == ParseResult::Complete;
+    more = more && try_parse_one_command(conn).result == ParseResult::Complete;
+    check(more, "cursor: the next two pipelined commands parse from the same buffer");
+    o = try_parse_one_command(conn);
+    check(o.result == ParseResult::Incomplete && conn.read_buffer == "*1\r\n$4\r\nPI" && conn.parse_cursor == 0,
+          "cursor: on Incomplete the consumed prefix is dropped once, leaving only the tail");
+}
+
 // AOF replay and the replication stream must not accept inline commands.
 static void test_inline_can_be_disabled()
 {
@@ -201,6 +320,8 @@ int main()
     test_negative_array_length();
     test_mismatched_bulk_length();
     test_genuinely_incomplete_is_not_an_error();
+    test_random_splits();
+    test_cursor_advances();
     test_inline_can_be_disabled();
 
     return test_summary();

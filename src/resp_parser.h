@@ -48,6 +48,8 @@ struct ClientConnection
     size_t replica_allowance = 0;
 
     size_t pending_output() const { return write_buffer.size() - write_offset; }
+    // Bytes received but not yet parsed into a command.
+    size_t unparsed_input() const { return read_buffer.size() - parse_cursor; }
 };
 // ---------------------------------------------------------------------------
 // ParseResult / ParseOutcome
@@ -69,16 +71,19 @@ struct ParseOutcome
     std::vector<std::string> command; // populated only when result == Complete
     std::string error_message;        // populated only when result == ProtocolError
 };
-// Attempts to parse exactly one complete RESP command (an array of bulk
-// strings, e.g. "*2\r\n$3\r\nGET\r\n$3\r\nfoo\r\n") from conn.read_buffer.
+// Attempts to parse exactly one complete command from conn.read_buffer,
+// starting at conn.parse_cursor: a RESP array of bulk strings (e.g.
+// "*2\r\n$3\r\nGET\r\n$3\r\nfoo\r\n") or, if conn.allow_inline, an
+// inline command line.
 //
-// - On Complete: the parsed command is returned, and conn.read_buffer /
-//   conn.parse_cursor are compacted (consumed bytes erased, cursor reset to
-//   0) so the caller can immediately call this again to check for a second
-//   pipelined command in the same buffer.
-// - On Incomplete: conn.read_buffer and conn.parse_cursor are left exactly
-//   as they were. The same bytes will be re-examined, together with
-//   whatever new bytes arrive, on the next call.
+// - On Complete: the parsed command is returned and parse_cursor moves past
+//   it, so the caller can call again for the next pipelined command. The
+//   consumed bytes are not erased yet (that would make a pipeline of P
+//   commands cost O(P^2) memmove), except that a fully consumed buffer is
+//   cleared at once.
+// - On Incomplete: the consumed prefix is dropped (read_buffer then holds
+//   only the unparsed tail and parse_cursor is 0). The tail will be
+//   re-examined, together with whatever new bytes arrive, on the next call.
 // - On ProtocolError: conn.read_buffer / conn.parse_cursor are left
 //   unmodified. The caller is expected to close the connection; this
 //   function does not attempt to resynchronize mid-stream, since after a

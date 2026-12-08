@@ -124,7 +124,7 @@ namespace
                 if (outcome.result == ParseResult::ProtocolError)
                 {
                     std::fclose(f);
-                    uint64_t at = bytes_fed - replay_conn.read_buffer.size();
+                    uint64_t at = bytes_fed - replay_conn.unparsed_input();
                     err = "AOF segment '" + name + "' is corrupted at byte " + std::to_string(at) +
                           " (" + outcome.error_message + ")";
                     return false;

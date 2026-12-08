@@ -1,5 +1,6 @@
 #include "resp_parser.h"
 
+#include <algorithm>
 #include <charconv>
 #include <cstdio>
 #include <limits>
@@ -175,36 +176,56 @@ namespace
         }
     }
 
-    // Inline command (telnet / nc style): one line of space-separated
-    // arguments ended by LF (an optional CR before it is dropped). Empty
-    // lines are skipped, as Redis does.
-    ParseOutcome parse_inline(ClientConnection &conn)
+    // Inline command (telnet / nc style) starting at `pos`: one line of
+    // space-separated arguments ended by LF (an optional CR before it is
+    // dropped). On Complete, `next` is the offset just past the line. An
+    // empty line gives Complete with no arguments, which the caller skips,
+    // as Redis does.
+    ParseOutcome parse_inline_at(const std::string &buf, size_t pos, size_t &next)
     {
-        while (true)
+        size_t nl = buf.find('\n', pos);
+        if (nl == std::string::npos)
         {
-            const std::string &buf = conn.read_buffer;
-            size_t nl = buf.find('\n');
-            if (nl == std::string::npos)
-            {
-                if (buf.size() > kMaxInlineLen)
-                    return {ParseResult::ProtocolError, {}, "too big inline request"};
-                return {ParseResult::Incomplete, {}, {}};
-            }
-            size_t end = nl;
-            if (end > 0 && buf[end - 1] == '\r')
-                --end;
-            std::string line = buf.substr(0, end);
-            std::vector<std::string> args;
-            if (!split_inline_args(line, args))
-                return {ParseResult::ProtocolError, {}, "unbalanced quotes in request"};
-            conn.read_buffer.erase(0, nl + 1);
+            if (buf.size() - pos > kMaxInlineLen)
+                return {ParseResult::ProtocolError, {}, "too big inline request"};
+            return {ParseResult::Incomplete, {}, {}};
+        }
+        size_t end = nl;
+        if (end > pos && buf[end - 1] == '\r')
+            --end;
+        std::vector<std::string> args;
+        if (!split_inline_args(buf.substr(pos, end - pos), args))
+            return {ParseResult::ProtocolError, {}, "unbalanced quotes in request"};
+        next = nl + 1;
+        return {ParseResult::Complete, std::move(args), {}};
+    }
+
+    // Consumed bytes are dropped here, once per batch (when the parser runs
+    // out of complete commands), instead of after every command. Erasing the
+    // front of the buffer after each of P pipelined commands moved O(P^2)
+    // bytes in total (F19).
+    ParseOutcome incomplete(ClientConnection &conn)
+    {
+        if (conn.parse_cursor > 0)
+        {
+            conn.read_buffer.erase(0, conn.parse_cursor);
             conn.parse_cursor = 0;
-            if (!args.empty())
-                return {ParseResult::Complete, std::move(args), {}};
-            if (conn.read_buffer.empty())
-                return {ParseResult::Incomplete, {}, {}};
-            if (conn.read_buffer[0] == '*')
-                return {ParseResult::Incomplete, {}, {}}; // let the caller parse RESP next
+        }
+        return {ParseResult::Incomplete, {}, {}};
+    }
+
+    // Marks everything before `end` as consumed. A fully consumed buffer is
+    // simply cleared, which costs nothing.
+    void consume(ClientConnection &conn, size_t end)
+    {
+        if (end >= conn.read_buffer.size())
+        {
+            conn.read_buffer.clear();
+            conn.parse_cursor = 0;
+        }
+        else
+        {
+            conn.parse_cursor = end;
         }
     }
 
@@ -213,29 +234,33 @@ namespace
 ParseOutcome try_parse_one_command(ClientConnection &conn)
 {
     const std::string &buf = conn.read_buffer;
+
+    // Inline commands: anything that does not start with '*' (F16). Empty
+    // lines are skipped.
+    while (conn.parse_cursor < buf.size() && buf[conn.parse_cursor] != '*')
+    {
+        if (!conn.allow_inline)
+            return {ParseResult::ProtocolError, {}, "expected '*' to start a command array"};
+        size_t next = 0;
+        ParseOutcome out = parse_inline_at(buf, conn.parse_cursor, next);
+        if (out.result == ParseResult::Incomplete)
+            return incomplete(conn);
+        if (out.result == ParseResult::ProtocolError)
+            return out;
+        consume(conn, next);
+        if (!out.command.empty())
+            return out;
+    }
+
     size_t pos = conn.parse_cursor;
+    if (pos >= buf.size())
+        return incomplete(conn);
 
     // --- Array header: "*<count>\r\n" ---------------------------------
-    if (pos >= buf.size())
-    {
-        return {ParseResult::Incomplete, {}, {}};
-    }
-    if (buf[pos] != '*')
-    {
-        // Anything that does not start with '*' is an inline command (F16).
-        if (pos != 0 || !conn.allow_inline)
-            return {ParseResult::ProtocolError, {}, "expected '*' to start a command array"};
-        ParseOutcome inline_outcome = parse_inline(conn);
-        if (inline_outcome.result == ParseResult::Incomplete && !conn.read_buffer.empty() &&
-            conn.read_buffer[0] == '*')
-            return try_parse_one_command(conn); // empty lines skipped, a RESP command follows
-        return inline_outcome;
-    }
-
     size_t header_end = find_crlf(buf, pos + 1);
     if (header_end == std::string::npos)
     {
-        return {ParseResult::Incomplete, {}, {}};
+        return incomplete(conn);
     }
 
     long long num_elements = 0;
@@ -259,14 +284,17 @@ ParseOutcome try_parse_one_command(ClientConnection &conn)
     size_t cursor = header_end + 2; // past the array header's \r\n
 
     std::vector<std::string> elements;
-    elements.reserve(static_cast<size_t>(num_elements));
+    // Do not trust the declared count for the allocation: "*1000000\r\n"
+    // alone would otherwise reserve tens of MB on every parse attempt while
+    // the rest of the command trickles in.
+    elements.reserve(static_cast<size_t>(std::min<long long>(num_elements, 16)));
 
     // --- Each element: "$<len>\r\n<len bytes>\r\n" ----------------------
     for (long long i = 0; i < num_elements; ++i)
     {
         if (cursor >= buf.size())
         {
-            return {ParseResult::Incomplete, {}, {}};
+            return incomplete(conn);
         }
         if (buf[cursor] != '$')
         {
@@ -276,7 +304,7 @@ ParseOutcome try_parse_one_command(ClientConnection &conn)
         size_t bulk_header_end = find_crlf(buf, cursor + 1);
         if (bulk_header_end == std::string::npos)
         {
-            return {ParseResult::Incomplete, {}, {}};
+            return incomplete(conn);
         }
 
         long long len = 0;
@@ -301,7 +329,7 @@ ParseOutcome try_parse_one_command(ClientConnection &conn)
 
         if (buf.size() < terminator_end)
         {
-            return {ParseResult::Incomplete, {}, {}};
+            return incomplete(conn);
         }
         if (buf[data_end] != '\r' || buf[data_end + 1] != '\n')
         {
@@ -314,9 +342,8 @@ ParseOutcome try_parse_one_command(ClientConnection &conn)
         cursor = terminator_end;
     }
 
-    // --- Success: compact the buffer and hand back the command ---------
-    conn.read_buffer.erase(0, cursor);
-    conn.parse_cursor = 0;
+    // --- Success: advance past the command and hand it back -------------
+    consume(conn, cursor);
 
     return {ParseResult::Complete, std::move(elements), {}};
 }

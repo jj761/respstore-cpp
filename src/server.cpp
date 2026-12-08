@@ -411,7 +411,7 @@ bool Server::process_commands(ClientConnection &conn)
         if (conn.pending_output() >= kOutputSoftLimit)
             return true; // backpressure: resume once output drains
 
-        size_t input_before = conn.read_buffer.size();
+        size_t input_before = conn.unparsed_input();
         ParseOutcome outcome = try_parse_one_command(conn);
         if (outcome.result == ParseResult::Incomplete)
             return false;
@@ -422,6 +422,7 @@ bool Server::process_commands(ClientConnection &conn)
             conn.write_buffer += encode_error("ERR Protocol error: " + outcome.error_message);
             conn.close_after_flush = true;
             conn.read_buffer.clear();
+            conn.parse_cursor = 0;
             return false;
         }
         if (conn.is_master_link)
@@ -432,7 +433,7 @@ bool Server::process_commands(ClientConnection &conn)
             execute_command(conn, outcome.command);
             conn.write_buffer.resize(reply_mark);
             bool was_ping = outcome.command.size() == 1 && (outcome.command[0] == "PING" || outcome.command[0] == "ping");
-            replication_note_applied(conn, input_before - conn.read_buffer.size(), was_ping);
+            replication_note_applied(conn, input_before - conn.unparsed_input(), was_ping);
             continue;
         }
         execute_command(conn, outcome.command);
