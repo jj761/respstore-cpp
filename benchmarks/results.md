@@ -233,3 +233,24 @@ redis-benchmark, 50 clients, 64-byte values, random keys (-r 100000), median of 
 | always | 16 | INCR | 16639 | 10466 | 1.59 |
 | always | 16 | LPUSH | 11905 | 10911 | 1.09 |
 | always | 16 | ZADD | 8351 | 19920 | 0.42 |
+
+## AOF record encoding (F23): callgrind instructions per request
+
+`benchmarks/callgrind_per_request.sh`, 200,000 requests, 50 clients, pipeline 16, random keys out of 100,000, appendfsync no. f22 is the build with F22, dev the build with F23.
+
+```
+command=set requests=200000 pipeline=16 clients=50
+f22/respstore: 8319 instructions per request
+dev/respstore: 5887 instructions per request
+command=incr requests=200000 pipeline=16 clients=50
+f22/respstore: 4945 instructions per request
+dev/respstore: 3618 instructions per request
+command=zadd requests=200000 pipeline=16 clients=50
+f22/respstore: 10034 instructions per request
+dev/respstore: 7306 instructions per request
+```
+
+Two repeated SET runs gave 8,319 and 8,317 before, 5,885 and 5,888 after. GET is not shown: on a fresh server every GET misses and replies nil, so it formats no length header and stays at 1,727 instructions. Redis 7.0.15 on the same SET and ZADD workloads, measured the same way (total instructions minus an idle run): about 10,500 for SET and about 12,700 for ZADD.
+
+Inclusive cost of `aof_log` per SET, from the same profiles: 3,374 instructions before, 945 after; before, most of it was allocating, copying and freeing the temporary strings of `encode_bulk_string`. An intermediate build that only switched the AOF to the existing `append_resp_array` (still formatting headers with `snprintf`) measured 8,122 instructions per SET and 5,298 per INCR; in its profile `__vsnprintf_internal` was called 800,007 times (four length headers per SET record) at about 480 instructions per call, 24% of all instructions. Replacing `snprintf` with `std::to_chars` gave the numbers above.
+

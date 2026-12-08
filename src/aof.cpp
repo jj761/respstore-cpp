@@ -274,9 +274,10 @@ void aof_log(const std::vector<std::string> &args)
         return;
     }
 
-    std::string entry = encode_resp_array(args);
-    g_pending += entry;
-    g_current_size += entry.size();
+    // Encoded straight into the buffer: no temporary string per record (F23).
+    size_t before = g_pending.size();
+    append_resp_array(g_pending, args);
+    g_current_size += g_pending.size() - before;
 
     // The record reaches the file in aof_write_pending(), which the server
     // calls before it sends any reply. Under "always" the fsync is owed, not

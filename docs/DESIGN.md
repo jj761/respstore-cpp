@@ -1,6 +1,6 @@
 # respstore design
 
-This document explains how respstore works and why it is built the way it is. Bug IDs (F1 to F22) refer to [BUGS.md](BUGS.md).
+This document explains how respstore works and why it is built the way it is. Bug IDs (F1 to F23) refer to [BUGS.md](BUGS.md).
 
 ## 1. Architecture
 
@@ -91,7 +91,7 @@ Why this is exactly-once: at any instant, the files on disk are a snapshot with 
 | `everysec` | From the timer, once a second | Up to about one second of writes |
 | `no` | Left to the operating system | Whatever the OS had not written back |
 
-Records are buffered: `aof_log` appends the record to an in-memory buffer, and `aof_write_pending()` passes the whole buffer to `write()` before any reply is sent (`flush_output` calls it first), at the end of every event-loop pass, and before any fsync, rotation or close. No reply leaves before its record has reached the kernel, so a process crash loses nothing acknowledged under any policy, and a pipeline of 16 writes costs one `write()` instead of 16. The first version wrote each record as it was logged (F22).
+Records are buffered: `aof_log` encodes the record straight into an in-memory buffer (no temporary string, and length headers formatted with `std::to_chars` rather than `snprintf`, F23), and `aof_write_pending()` passes the whole buffer to `write()` before any reply is sent (`flush_output` calls it first), at the end of every event-loop pass, and before any fsync, rotation or close. No reply leaves before its record has reached the kernel, so a process crash loses nothing acknowledged under any policy, and a pipeline of 16 writes costs one `write()` instead of 16. The first version wrote each record as it was logged (F22).
 
 Group commit under `always`: a handler only logs its record; `aof_log` notes that an fsync is owed. While one is owed, `service_client` does not send replies and marks the connection dirty instead. At the end of the event-loop pass, `after_events()` performs one `fdatasync` for every write of the pass, then sends the held replies (and the replication stream). The guarantee is unchanged, since no reply to a write leaves before the write is on disk, but 50 clients writing at once cost one disk flush instead of 50, and a pipeline of 16 writes costs one instead of 16. The first version fsynced inside `aof_log` for every record (F21).
 

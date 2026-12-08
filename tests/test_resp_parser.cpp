@@ -194,6 +194,32 @@ static std::string encode_resp(const std::vector<std::string> &args)
     return out;
 }
 
+// The AOF and the replication stream store commands as encoded by
+// encode_resp_array and append_resp_array; both must produce exactly the
+// bytes a client would send, including for empty and binary arguments,
+// and for records appended after other data (F23).
+static void test_array_encoders()
+{
+    const std::string binary("a\0b\r\nc", 6);
+    const std::vector<std::vector<std::string>> cases = {
+        {},
+        {"PING"},
+        {"SET", "k", ""},
+        {"SET", binary, std::string(300, 'x')},
+        {"INCR", "counter:000123"},
+    };
+    for (const auto &args : cases)
+    {
+        std::string expected = encode_resp(args);
+        check(encode_resp_array(args) == expected,
+              "encode_resp_array matches the wire format for " + std::to_string(args.size()) + " args");
+        std::string out = "prefix";
+        append_resp_array(out, args);
+        check(out == "prefix" + expected,
+              "append_resp_array appends the wire format for " + std::to_string(args.size()) + " args");
+    }
+}
+
 static void test_random_splits()
 {
     unsigned seed = 12345;
@@ -323,6 +349,7 @@ int main()
     test_random_splits();
     test_cursor_advances();
     test_inline_can_be_disabled();
+    test_array_encoders();
 
     return test_summary();
 }

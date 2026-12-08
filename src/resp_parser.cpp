@@ -383,20 +383,33 @@ std::string encode_null_array()
 
 std::string encode_resp_array(const std::vector<std::string> &items)
 {
-    std::string out = "*" + std::to_string(items.size()) + "\r\n";
-    for (const auto &item : items)
-    {
-        out += encode_bulk_string(item);
-    }
+    // One allocation for the whole array, instead of several temporary
+    // strings per argument through encode_bulk_string() (F23).
+    std::string out;
+    append_resp_array(out, items);
     return out;
 }
 
+namespace
+{
+    // Appends a RESP length header such as "$64\r\n" or "*3\r\n".
+    // std::to_chars, not snprintf: snprintf cost about 480 instructions per
+    // header, four of them per SET record in the AOF (F23).
+    void append_length_header(std::string &out, char type, size_t length)
+    {
+        char header[24];
+        header[0] = type;
+        char *end = std::to_chars(header + 1, header + sizeof(header) - 2, length).ptr;
+        end[0] = '\r';
+        end[1] = '\n';
+        out.append(header, static_cast<size_t>(end + 2 - header));
+    }
+} // namespace
+
 void append_bulk_string(std::string &out, const std::string &s)
 {
-    char header[32];
-    int n = std::snprintf(header, sizeof(header), "$%zu\r\n", s.size());
-    out.reserve(out.size() + static_cast<size_t>(n) + s.size() + 2);
-    out.append(header, static_cast<size_t>(n));
+    out.reserve(out.size() + s.size() + 24);
+    append_length_header(out, '$', s.size());
     out.append(s);
     out.append("\r\n", 2);
 }
@@ -407,9 +420,7 @@ void append_resp_array(std::string &out, const std::vector<std::string> &items)
     for (const auto &item : items)
         total += item.size() + 16;
     out.reserve(out.size() + total);
-    char header[32];
-    int n = std::snprintf(header, sizeof(header), "*%zu\r\n", items.size());
-    out.append(header, static_cast<size_t>(n));
+    append_length_header(out, '*', items.size());
     for (const auto &item : items)
         append_bulk_string(out, item);
 }

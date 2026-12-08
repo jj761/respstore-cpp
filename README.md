@@ -191,7 +191,7 @@ Bugs found in the original version, with their root causes, fixes and regression
 
 ## Benchmarks
 
-All numbers come from one laptop: Intel i7-1255U, 6 logical CPUs, under WSL2 (kernel 6.6.87.2), against Redis 7.0.15 on the same machine. Both servers run with their append-only log on and the same fsync policy; Redis has RDB snapshots off. The client is the stock `redis-benchmark`: 50 connections, 64-byte values, random keys out of 100,000 (`-r 100000`), so every write does real work. Each cell is the median of 3 runs, and runs alternate between the two servers so that drift (turbo, heat, background load) hits both equally. Reproduce with `python3 benchmarks/bench.py`. Raw output, including the before and after runs below, is in [benchmarks/results.md](benchmarks/results.md). This matrix was measured before F22 (Optimization 3 below); see there for why it has not been re-run yet.
+All numbers come from one laptop: Intel i7-1255U, 6 logical CPUs, under WSL2 (kernel 6.6.87.2), against Redis 7.0.15 on the same machine. Both servers run with their append-only log on and the same fsync policy; Redis has RDB snapshots off. The client is the stock `redis-benchmark`: 50 connections, 64-byte values, random keys out of 100,000 (`-r 100000`), so every write does real work. Each cell is the median of 3 runs, and runs alternate between the two servers so that drift (turbo, heat, background load) hits both equally. Reproduce with `python3 benchmarks/bench.py`. Raw output, including the before and after runs below, is in [benchmarks/results.md](benchmarks/results.md). This matrix was measured before F22 and F23 (Optimizations 3 and 4 below); see Optimization 3 for why it has not been re-run yet.
 
 Requests per second (ratio = respstore / Redis):
 
@@ -207,7 +207,7 @@ Requests per second (ratio = respstore / Redis):
 How to read it:
 
 - Without pipelining, both servers are bound by round trips and system calls, and respstore lands between 80% and 126% of Redis on every write and on GET outside the `always` rows.
-- At pipeline depth 16 with `no` or `everysec`, Redis is ahead on most writes: respstore reaches 77 to 89% of Redis on SET and INCR, and 49 to 70% on ZADD into one large sorted set. Profiling found that most of the SET and INCR gap was one `write()` per logged command (F22, Optimization 3 below).
+- At pipeline depth 16 with `no` or `everysec`, Redis is ahead on most writes: respstore reaches 77 to 89% of Redis on SET and INCR, and 49 to 70% on ZADD into one large sorted set. Profiling found that most of the SET and INCR gap was one `write()` per logged command (F22, Optimization 3 below), and that encoding each AOF record cost more instructions than the rest of a SET (F23, Optimization 4).
 - With `always`, both servers are bound by the disk flush (about 2,000 writes per second without pipelining), and respstore matches Redis because both share one fsync among all the writes of an event-loop pass (see below).
 - Treat differences under about 15% as noise. An earlier run of the matrix on the same day (before random keys and interleaving were added) differed from this one by more than that in several cells, for both servers. The GET cells in the `always` rows come from runs of well under a second and swing the most.
 
@@ -259,6 +259,20 @@ CPU time and write calls per request (write calls counted by `/proc/<pid>/io`; R
 | everysec | ZADD | 1.000 / 0.062 / 0.065 | 11.70 / 6.00 / 2.23 | 26.30 / 20.70 / 10.28 |
 
 Kernel time per request fell in all 18 before and after pairs. Throughput could not be measured reliably on the evening of this change: a Docker workload with its own load generator was using 25 to 95% of the CPU inside the same WSL2 virtual machine, and `bench.py` results swung by more than 2x between runs for both servers, including on GET, which this change does not touch (raw output in [benchmarks/results.md](benchmarks/results.md)). The CPU times above are far less sensitive to that than requests per second. The matrix at the top of this section should be re-run on a quiet machine.
+
+### Optimization 4: encoding AOF records without temporaries or snprintf (F23)
+
+The callgrind profile taken for F22 showed `aof_log` at 40% of all user-space instructions of a pipelined SET: about 3,400 instructions to encode one record of three short arguments. The encoder built each argument from temporary strings, several allocations per argument. The allocation-free encoder already used for replies was not much cheaper: it formatted each length header (`*3`, `$64`) with `snprintf`, about 480 instructions per call, so moving the AOF to it alone only took SET from 8,319 to 8,122 instructions. Records are now encoded straight into the AOF buffer, and length headers are formatted with `std::to_chars`. The reply encoders `send_bulk` and `send_array` share these helpers. `aof_log` now costs about 950 instructions per SET record.
+
+User-space instructions per request, measured with `benchmarks/callgrind_per_request.sh` (200,000 requests, 50 clients, pipeline 16, random keys, appendfsync no; startup subtracted). Instruction counts do not depend on other load on the machine; repeated runs agreed within 0.2%.
+
+| command | before | after | Redis 7.0.15, same workload |
+|---|---:|---:|---:|
+| SET | 8,319 | 5,885 | about 10,500 |
+| INCR | 4,945 | 3,618 | not measured |
+| ZADD | 10,034 | 7,306 | about 12,700 |
+
+SET, INCR and ZADD each run about 27 to 29% fewer instructions. Fewer instructions is not the same as more requests per second, and the throughput effect has not been measured yet, for the reason given under Optimization 3.
 
 ## Known limitations and non-goals
 
