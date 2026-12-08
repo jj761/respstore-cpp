@@ -174,7 +174,8 @@ namespace
         // The hog can still drain its reply afterwards.
         Reply big = hog.read_reply();
         check(big.type == Reply::Type::Bulk && big.str.size() == value.size(),
-              "T5 the stalled client still receives its full 32 MB reply once it reads");
+              "T5 the stalled client still receives its full 32 MB reply once it reads (" +
+                  (big.type == Reply::Type::Bulk ? std::to_string(big.str.size()) + " bytes" : big.describe()) + ")");
     }
 
     // Graceful shutdown on SIGTERM.
@@ -193,7 +194,11 @@ int main()
 
     TempDir dir;
     int port = find_free_port();
-    ServerProcess server(dir.path(), port);
+    // These tests are about the network path, not the disk. With the
+    // default fsync on every write, the 32 MB SET in T5 spends 1 to 4 s in
+    // fdatasync on a slow disk (measured on WSL2), which can exceed the
+    // client timeout and makes T5 measure the disk instead of fairness.
+    ServerProcess server(dir.path(), port, {"--appendfsync", "no"});
     if (!server.start())
     {
         check(false, "server starts");
