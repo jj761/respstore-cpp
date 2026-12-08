@@ -223,7 +223,7 @@ ParseOutcome try_parse_one_command(ClientConnection &conn)
     if (buf[pos] != '*')
     {
         // Anything that does not start with '*' is an inline command (F16).
-        if (pos != 0)
+        if (pos != 0 || !conn.allow_inline)
             return {ParseResult::ProtocolError, {}, "expected '*' to start a command array"};
         ParseOutcome inline_outcome = parse_inline(conn);
         if (inline_outcome.result == ParseResult::Incomplete && !conn.read_buffer.empty() &&

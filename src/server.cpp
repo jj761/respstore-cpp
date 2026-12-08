@@ -608,6 +608,7 @@ bool Server::add_connection(int fd, bool master_link)
     ClientConnection conn;
     conn.fd = fd;
     conn.is_master_link = master_link;
+    conn.allow_inline = !master_link;
     // EPOLLOUT reports completion of the non-blocking connect().
     conn.epoll_events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
     epoll_event ev{};

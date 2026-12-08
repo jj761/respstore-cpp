@@ -107,6 +107,7 @@ namespace
         // Throwaway connection: replies go into its write_buffer and are
         // discarded after each command.
         ClientConnection replay_conn;
+        replay_conn.allow_inline = false; // a non-RESP line here is corruption
         uint64_t bytes_fed = 0;
         uint64_t commands = 0;
         char buf[65536];

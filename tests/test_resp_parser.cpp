@@ -182,6 +182,16 @@ void test_genuinely_incomplete_is_not_an_error()
           "genuinely_incomplete: completed command contents correct");
 }
 
+// AOF replay and the replication stream must not accept inline commands.
+static void test_inline_can_be_disabled()
+{
+    ClientConnection conn;
+    conn.allow_inline = false;
+    conn.read_buffer = "GARBAGE\r\n";
+    check(try_parse_one_command(conn).result == ParseResult::ProtocolError,
+          "allow_inline=false: a non-RESP line is a protocol error");
+}
+
 int main()
 {
     test_single_recv();
@@ -191,6 +201,7 @@ int main()
     test_negative_array_length();
     test_mismatched_bulk_length();
     test_genuinely_incomplete_is_not_an_error();
+    test_inline_can_be_disabled();
 
     return test_summary();
 }

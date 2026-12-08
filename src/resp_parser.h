@@ -41,6 +41,10 @@ struct ClientConnection
     bool is_replica_connection = false;
     bool is_master_link = false;
     bool pending_close = false;
+    // Inline commands (telnet style) are accepted from clients, but not
+    // when replaying the AOF or reading the replication stream, where a
+    // line that is not a RESP array can only mean corruption.
+    bool allow_inline = true;
     size_t replica_allowance = 0;
 
     size_t pending_output() const { return write_buffer.size() - write_offset; }

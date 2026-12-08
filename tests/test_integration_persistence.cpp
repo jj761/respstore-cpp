@@ -214,6 +214,27 @@ namespace
             check(s.log().find("not the newest") != std::string::npos, "T3 message says which segment and why");
         }
         {
+            // A line of garbage between valid records (a stray write, bit
+            // rot) is corruption. It must not be executed as an inline
+            // command, which would just skip it as an unknown command.
+            TempDir dir;
+            int port = find_free_port();
+            {
+                ServerProcess s(dir.path(), port);
+                s.start();
+                RespClient c(port);
+                c.cmd({"SET", "a", "1"});
+                s.kill9();
+            }
+            auto segs = segment_files(dir.path());
+            if (segs.empty())
+                return;
+            write_file(dir.file(segs.back()), "GARBAGE in the log\r\n*3\r\n$3\r\nSET\r\n$1\r\nz\r\n$1\r\n1\r\n", true);
+            ServerProcess s(dir.path(), port);
+            check(!s.start(3000), "T3 a garbage line inside a segment is fatal, not run as an inline command");
+            check(s.log().find("corrupted") != std::string::npos, "T3 the garbage line is reported as corruption");
+        }
+        {
             // --aof-load-truncated no makes even a torn final record fatal.
             TempDir dir;
             int port = find_free_port();
