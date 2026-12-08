@@ -5,3 +5,8 @@ compile_commands.json
 .cache/
 *.aof
 *.rdb
+
+# ctest output and stray temp files
+Testing/
+*.tmp
+*_asan
