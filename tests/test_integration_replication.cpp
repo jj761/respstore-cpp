@@ -1,4 +1,4 @@
-// WP5 replication tests (R1 to R8 and R10 from the handover). Every test runs
+// Replication tests R1 to R8 and R10 (docs/DESIGN.md). Every test runs
 // two real server processes on their own ports and temp directories and
 // polls (up to a few seconds) for the follower to converge.
 

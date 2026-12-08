@@ -16,7 +16,7 @@
 // matches real Redis semantics -- an empty list is not a value that exists,
 // so LLEN/EXISTS-equivalent checks on a since-emptied key report "no key"
 // rather than "a list of length 0". Mirrors HashStore's key-lifecycle
-// convention (Phase 4, Session 5) for the same reason: consistency across
+// convention for the same reason: consistency across
 // datastore/*.h so command_dispatch.cpp treats all types uniformly.
 //
 // Keyspace and TTL behavior comes from KeyedStore. Pushing onto an

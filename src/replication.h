@@ -7,7 +7,7 @@
 struct ClientConnection;
 
 // ---------------------------------------------------------------------------
-// Leader-follower replication (WP5).
+// Leader-follower replication.
 //
 // Asynchronous, one leader and any number of followers, full resync only.
 // The wire protocol follows Redis closely enough that redis-cli can drive it:

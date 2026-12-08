@@ -5,7 +5,7 @@
 #include <vector>
 
 // ---------------------------------------------------------------------------
-// AOF (Append-Only File) persistence, segmented (WP2).
+// AOF (Append-Only File) persistence, segmented.
 //
 // The log is a series of segment files in the data directory:
 //

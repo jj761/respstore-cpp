@@ -26,7 +26,7 @@ public:
     int run();
 
     // TEST-ONLY. Runs the event loop until at least tick_target timer
-    // ticks have fired, then returns. Used by the Phase 3 regression test
+    // ticks have fired, then returns. Used by test_server
     // to verify the timer keeps firing with zero connected clients, without
     // relying on a separate thread to interrupt epoll_wait.
     void run_for_testing(long tick_target);
@@ -73,7 +73,7 @@ public:
     // to its master) in the client table.
     bool add_connection(int fd, bool master_link);
 
-    // Output-buffer limits (WP1). Past the soft limit the server stops
+    // Output-buffer limits. Past the soft limit the server stops
     // executing further commands from that client until its pending output
     // drains (backpressure: a client that pipelines faster than it reads
     // cannot make the server buffer unbounded replies). Past the hard limit

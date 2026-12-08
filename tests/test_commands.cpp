@@ -1,4 +1,4 @@
-// WP6 command coverage: every command added for redis-cli and
+// Command coverage: every command added for redis-cli and
 // redis-benchmark compatibility, checked against the exact replies Redis 7
 // gives for the same input.
 

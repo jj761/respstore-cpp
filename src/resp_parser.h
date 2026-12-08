@@ -11,7 +11,7 @@
 // recv(); parse_cursor tracks how far into read_buffer we've successfully
 // parsed.
 //
-// Output (WP1): command handlers append replies to write_buffer. The server
+// Output: command handlers append replies to write_buffer. The server
 // sends from write_buffer[write_offset..] and keeps whatever the kernel did
 // not accept, registering EPOLLOUT until it drains. write_offset avoids
 // erasing the front of a large buffer after every partial send; the buffer
@@ -92,11 +92,10 @@ struct ParseOutcome
 [[nodiscard]] ParseOutcome try_parse_one_command(ClientConnection &conn);
 
 // ---------------------------------------------------------------------------
-// RESP encoding (Phase 2 addition). Pure functions, no dependency on
-// ClientConnection -- callers append the returned string onto
-// conn.write_buffer themselves. encode_resp_array is here (not just
-// per-type helpers) because Phase 5 (AOF) reuses it verbatim to log write
-// commands in wire format, per the plan.
+// RESP encoding. Pure functions, no dependency on ClientConnection --
+// callers append the returned string onto conn.write_buffer themselves.
+// encode_resp_array is here (not just per-type helpers) because the AOF and
+// the replication stream reuse it to write commands in wire format.
 // ---------------------------------------------------------------------------
 std::string encode_simple_string(const std::string &s);
 std::string encode_error(const std::string &s);

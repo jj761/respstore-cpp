@@ -4,7 +4,7 @@
 #include <string>
 
 // ---------------------------------------------------------------------------
-// RDB (point-in-time snapshot) persistence, format version 2 (WP2).
+// RDB (point-in-time snapshot) persistence, format version 2.
 //
 // Binary, little-endian raw integers (x86-64 only, a documented assumption),
 // no compression:

@@ -1,4 +1,4 @@
-// WP2 durability tests. Each runs the real server binary in its own temp
+// Durability tests. Each runs the real server binary in its own temp
 // directory, crashes it with SIGKILL (or the RESPSTORE_CRASH_AT hook) at a
 // chosen point, restarts it in the same directory and checks what survived.
 

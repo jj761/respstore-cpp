@@ -6,7 +6,7 @@
 #include <optional>
 
 // ---------------------------------------------------------------------------
-// Expiry model (WP3).
+// Expiry model.
 //
 // In memory, a key's deadline is an absolute time in MILLISECONDS on the
 // steady clock. steady_clock is used deliberately: it never jumps when the

@@ -10,3 +10,7 @@ compile_commands.json
 Testing/
 *.tmp
 *_asan
+
+# AOF segments and snapshot temp files
+*.aof.*
+*.rdb.tmp*

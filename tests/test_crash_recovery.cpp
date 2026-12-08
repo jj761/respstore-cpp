@@ -1,4 +1,4 @@
-// Randomized crash-recovery test (WP2 acceptance).
+// Randomized crash-recovery test.
 //
 // Each iteration: start the server on the same data directory, send random
 // writes one at a time (plus occasional SAVE/BGSAVE), while a second thread

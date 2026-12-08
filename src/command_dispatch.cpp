@@ -44,7 +44,7 @@ namespace
 
     // Cross-type keyspace lookup for DEL/EXISTS/EXPIRE/TTL/TYPE and friends.
     //
-    // Invariant (WP4): a key lives in at most one of the four stores. Every
+    // Invariant: a key lives in at most one of the four stores. Every
     // type-specific command checks the key's type first and replies
     // WRONGTYPE on a mismatch, and SET removes the key from the other stores
     // before writing, so the invariant holds by construction and the first
@@ -974,7 +974,7 @@ namespace
     }
 
 
-    // --- WP6: commands for redis-cli / redis-benchmark compatibility --------
+    // --- Commands for redis-cli / redis-benchmark compatibility -------------
 
     const std::unordered_map<std::string, CommandSpec> &command_table();
 

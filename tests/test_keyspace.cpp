@@ -1,4 +1,4 @@
-// WP4: type safety and keyspace semantics (F6).
+// Type safety and keyspace semantics (F6 in docs/BUGS.md).
 //
 // Part 1 checks the exact F6 reproduction and WRONGTYPE for every
 // type-specific command. Part 2 is a model-based randomized test: random

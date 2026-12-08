@@ -349,8 +349,7 @@ ParseOutcome try_parse_one_command(ClientConnection &conn)
 }
 
 // ---------------------------------------------------------------------------
-// RESP encoding — Phase 2 addition, appended after Phase 1's parser so the
-// tested decode logic above is untouched.
+// RESP encoding.
 // ---------------------------------------------------------------------------
 std::string encode_simple_string(const std::string &s)
 {

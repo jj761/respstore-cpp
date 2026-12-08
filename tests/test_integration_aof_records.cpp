@@ -1,4 +1,4 @@
-// WP3 checks on exactly what reaches the AOF (F9, F11): the log should hold
+// Checks on exactly what reaches the AOF (F9, F11): the log should hold
 // one canonical record per real mutation and nothing for failed or no-op
 // commands. Reads the newest AOF segment the real server wrote.
 

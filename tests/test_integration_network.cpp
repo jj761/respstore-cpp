@@ -1,5 +1,5 @@
-// WP1 network write-path tests. All run against the real server binary over
-// TCP. Before WP1 the server called send() once per command on a
+// Network write-path tests. All run against the real server binary over
+// TCP. Originally the server called send() once per command on a
 // non-blocking socket and threw away whatever the kernel did not accept, so
 // any reply bigger than the socket send buffer was silently truncated.
 

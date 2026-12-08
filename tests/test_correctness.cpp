@@ -1,4 +1,4 @@
-// WP3 regression tests: one block per finding from the handover's bug list,
+// Regression tests: one block per finding in docs/BUGS.md,
 // using the exact reproduction values recorded there. Expected values are
 // what real Redis 7 returns for the same commands.
 

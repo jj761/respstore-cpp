@@ -1,4 +1,4 @@
-// WP6 operability tests against the real binary: inline commands (telnet /
+// Operability tests against the real binary: inline commands (telnet /
 // nc style), QUIT, --maxclients, --bind, active expiry, and a smoke run of
 // the real redis-cli and redis-benchmark when they are installed.
 

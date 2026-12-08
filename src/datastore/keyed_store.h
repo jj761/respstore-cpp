@@ -11,7 +11,7 @@
 // ---------------------------------------------------------------------------
 // KeyedStore<Entry>: the keyspace and TTL behavior shared by all four stores.
 //
-// Before WP3 each store carried its own copy of find_valid, exists, del,
+// Originally each store carried its own copy of find_valid, exists, del,
 // expire, ttl and the expired-entry skip in for_each; the copies had already
 // drifted (comments said "rounded up", code truncated). They now live here
 // once. Entry only needs a `Deadline expires_at` member.

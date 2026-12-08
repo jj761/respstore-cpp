@@ -5,7 +5,7 @@
 #include <sys/types.h>
 
 // ---------------------------------------------------------------------------
-// Persistence orchestration (WP2): ties the segmented AOF (aof.h) and the
+// Persistence orchestration: ties the segmented AOF (aof.h) and the
 // snapshot (rdb.h) together. All the ordering rules that make recovery
 // exactly-once live here, in one place:
 //
