@@ -207,7 +207,7 @@ Requests per second (ratio = respstore / Redis):
 How to read it:
 
 - Without pipelining, both servers are bound by round trips and system calls, and respstore lands between 80% and 126% of Redis on every write and on GET outside the `always` rows.
-- At pipeline depth 16 with `no` or `everysec`, Redis is ahead on most writes: respstore reaches 77 to 89% of Redis on SET and INCR, and 49 to 70% on ZADD into one large sorted set. Profiling found that most of the SET and INCR gap was one `write()` per logged command (F22, Optimization 3 below), and that encoding each AOF record cost more instructions than the rest of a SET (F23, Optimization 4).
+- At pipeline depth 16 with `no` or `everysec`, Redis is ahead on most writes: respstore reaches 77 to 89% of Redis on SET and INCR, and 49 to 70% on ZADD into one large sorted set. Profiling found that most of the SET and INCR gap was one `write()` per logged command (F22, Optimization 3 below), and that encoding each AOF record cost more instructions than the rest of a SET (F23, Optimization 4). ZADD into a large sorted set is still behind; see "Still slower" below.
 - With `always`, both servers are bound by the disk flush (about 2,000 writes per second without pipelining), and respstore matches Redis because both share one fsync among all the writes of an event-loop pass (see below).
 - Treat differences under about 15% as noise. An earlier run of the matrix on the same day (before random keys and interleaving were added) differed from this one by more than that in several cells, for both servers. The GET cells in the `always` rows come from runs of well under a second and swing the most.
 
@@ -273,6 +273,16 @@ User-space instructions per request, measured with `benchmarks/callgrind_per_req
 | ZADD | 10,034 | 7,306 | about 12,700 |
 
 SET, INCR and ZADD each run about 27 to 29% fewer instructions. Fewer instructions is not the same as more requests per second, and the throughput effect has not been measured yet, for the reason given under Optimization 3.
+
+### Still slower: ZADD into a large sorted set
+
+ZADD into one sorted set that grows to about 86,500 members (`-r 100000`) is where respstore stays furthest behind Redis, and neither fix above changes that much. What the measurements show:
+
+- It is not the instruction count. respstore runs fewer instructions per ZADD than Redis: 7,306 after F23, against about 12,700.
+- It depends on the size of the set. With about 1,000 members, respstore used less user CPU per ZADD than Redis (median 1.30 against 2.05 µs); with about 86,500 members it used more (8.85 against 3.55 µs). These are medians of 3 interleaved runs taken while the machine was still partly busy, so single runs vary widely. Earlier runs under heavier load (build before F22) showed the same shape: about the same user CPU as Redis with 1,000 members, about twice as much with 86,500.
+- respstore's sorted set takes about twice the memory. The server grew by 259 bytes per member, against about 138 for Redis: 21.9 MB against 11.5 to 11.9 MB for the whole set, on a CPU with a 12 MB last-level cache. Under callgrind's cache simulation, respstore had about 3.5 last-level cache read misses per ZADD inside the event loop, against about 0.33 for Redis over its whole run.
+
+This points at memory access rather than computation, but the profile cannot say which part of the data structure costs the time: callgrind does not model the TLB or real miss latency, and `perf` is not available here. So no cause is claimed. Two layout differences are worth testing next: each skiplist node keeps its level array in a separate `std::vector` allocation, where Redis stores the levels inside the node, and every member is stored twice (in the skiplist node and in the hash map node), where Redis shares one string between the two.
 
 ## Known limitations and non-goals
 

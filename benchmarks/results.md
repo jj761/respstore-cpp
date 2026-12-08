@@ -254,3 +254,41 @@ Two repeated SET runs gave 8,319 and 8,317 before, 5,885 and 5,888 after. GET is
 
 Inclusive cost of `aof_log` per SET, from the same profiles: 3,374 instructions before, 945 after; before, most of it was allocating, copying and freeing the temporary strings of `encode_bulk_string`. An intermediate build that only switched the AOF to the existing `append_resp_array` (still formatting headers with `snprintf`) measured 8,122 instructions per SET and 5,298 per INCR; in its profile `__vsnprintf_internal` was called 800,007 times (four length headers per SET record) at about 480 instructions per call, 24% of all instructions. Replacing `snprintf` with `std::to_chars` gave the numbers above.
 
+## ZADD into a large sorted set
+
+CPU time per request against the size of the set (same method as the F22 section: one redis-benchmark run of 400,000 ZADDs per line, 50 clients, pipeline 16, appendfsync no, scores and members drawn from `-r`; members_r=1000 ends with about 1,000 members, members_r=100000 with about 86,500). Build with F23. The machine was still partly busy (vmstat: 25 to 50% of the CPU in use by other work).
+
+```
+members_r=1000 respstore zadd  no       P16 rps=  512821 user_us/req=1.43 sys_us/req=0.55 reads/req=0.000 writes/req=0.062
+members_r=1000 redis     zadd  no       P16 rps=  474496 user_us/req=1.77 sys_us/req=0.45 reads/req=0.063 writes/req=0.065
+members_r=1000 respstore zadd  no       P16 rps=  488400 user_us/req=1.30 sys_us/req=0.72 reads/req=0.000 writes/req=0.062
+members_r=1000 redis     zadd  no       P16 rps=  386847 user_us/req=2.05 sys_us/req=0.50 reads/req=0.063 writes/req=0.065
+members_r=1000 respstore zadd  no       P16 rps=  600601 user_us/req=1.18 sys_us/req=0.55 reads/req=0.000 writes/req=0.062
+members_r=1000 redis     zadd  no       P16 rps=  265076 user_us/req=3.00 sys_us/req=0.68 reads/req=0.063 writes/req=0.065
+members_r=100000 respstore zadd  no       P16 rps=   92743 user_us/req=8.45 sys_us/req=1.80 reads/req=0.000 writes/req=0.062
+members_r=100000 redis     zadd  no       P16 rps=  115141 user_us/req=6.55 sys_us/req=1.20 reads/req=0.063 writes/req=0.065
+members_r=100000 respstore zadd  no       P16 rps=   85616 user_us/req=9.28 sys_us/req=1.57 reads/req=0.000 writes/req=0.062
+members_r=100000 redis     zadd  no       P16 rps=  235018 user_us/req=3.55 sys_us/req=0.57 reads/req=0.063 writes/req=0.065
+members_r=100000 respstore zadd  no       P16 rps=   85727 user_us/req=8.85 sys_us/req=1.75 reads/req=0.000 writes/req=0.062
+members_r=100000 redis     zadd  no       P16 rps=  299625 user_us/req=2.88 sys_us/req=0.42 reads/req=0.063 writes/req=0.065
+```
+
+Memory: resident set growth of the server process over one run of 200,000 ZADDs with `-r 100000` (two runs each):
+
+```
+respstore members=86486 rss_growth_kb=21896 bytes_per_member=259
+redis     members=86500 rss_growth_kb=11520 bytes_per_member=136
+respstore members=86629 rss_growth_kb=21944 bytes_per_member=259
+redis     members=86599 rss_growth_kb=11904 bytes_per_member=140
+```
+
+Callgrind with `--cache-sim=yes` (build before F22, 200,000 ZADDs, pipeline 16, `-r 100000`; the simulated last-level cache is the host's 12 MB L3):
+
+| | instructions | L1 data read misses | last-level data read misses |
+|---|---:|---:|---:|
+| respstore, inside `Server::event_loop` | 1,943,550,890 | 13,792,003 | 693,389 |
+| respstore, whole run | 1,999,852,184 | 14,449,470 | 1,094,518 |
+| Redis, whole run | 2,567,665,557 | 11,954,504 | 66,016 |
+
+The whole-run respstore figure includes freeing the sorted set at shutdown; Redis does not free its dataset on exit.
+
