@@ -28,6 +28,8 @@ namespace
     bool g_dirty_since_fsync = false;
     bool g_load_truncated = true;
     AofFsyncPolicy g_policy = AofFsyncPolicy::Always;
+    uint64_t g_fsync_count = 0; // fsyncs of AOF segments, for INFO
+    bool g_sync_owed = false;   // "always": written records not yet fsynced
 
     bool parse_segment_name(const char *name, uint64_t &seq)
     {
@@ -283,18 +285,28 @@ void aof_log(const std::vector<std::string> &args)
     }
     g_current_size += entry.size();
 
+    // Under "always" the fsync is owed, not done here: the server calls
+    // aof_sync_owed() once per pass of the event loop, before it sends any
+    // reply, so every write of that pass shares one fsync (group commit).
     if (g_policy == AofFsyncPolicy::Always)
-    {
-        if (fdatasync(g_aof_fd) != 0)
-        {
-            std::fprintf(stderr, "FATAL: fsync failed on AOF: %s\n", std::strerror(errno));
-            std::exit(1);
-        }
-    }
+        g_sync_owed = true;
     else
-    {
         g_dirty_since_fsync = true;
+}
+
+bool aof_sync_pending() { return g_sync_owed; }
+
+void aof_sync_owed()
+{
+    if (!g_sync_owed || g_aof_fd < 0)
+        return;
+    if (fdatasync(g_aof_fd) != 0)
+    {
+        std::fprintf(stderr, "FATAL: fsync failed on AOF: %s\n", std::strerror(errno));
+        std::exit(1);
     }
+    ++g_fsync_count;
+    g_sync_owed = false;
 }
 
 uint64_t aof_rotate()
@@ -310,6 +322,7 @@ uint64_t aof_rotate()
     close(g_aof_fd);
     g_aof_fd = -1;
     g_dirty_since_fsync = false;
+    g_sync_owed = false; // the fsync above covered it
     std::string err;
     if (!open_segment(closed + 1, err))
     {
@@ -340,9 +353,12 @@ void aof_periodic_fsync()
     if (g_aof_fd >= 0 && g_dirty_since_fsync && g_policy == AofFsyncPolicy::EverySec)
     {
         fdatasync(g_aof_fd);
+        ++g_fsync_count;
         g_dirty_since_fsync = false;
     }
 }
+
+uint64_t aof_fsync_count() { return g_fsync_count; }
 
 void aof_close()
 {

@@ -23,10 +23,11 @@
 // i.e. the exact wire bytes a client would have sent, so replay reuses the
 // normal parser and execute_command() instead of a second code path.
 //
-// fsync policy (see aof_set_fsync_policy): "always" (default) fsyncs every
-// record before the command is acknowledged, so no acknowledged write can be
-// lost; "everysec" fsyncs from the timer once per second; "no" leaves it to
-// the OS.
+// fsync policy (see aof_set_fsync_policy): "always" (default) fsyncs before
+// any reply to a write is sent, so no acknowledged write can be lost. All the
+// writes executed in one pass of the event loop share that fsync (group
+// commit: see aof_sync_owed). "everysec" fsyncs from the timer once per
+// second; "no" leaves it to the OS.
 // ---------------------------------------------------------------------------
 
 enum class AofFsyncPolicy
@@ -67,6 +68,14 @@ void aof_log(const std::vector<std::string> &args);
 // True while aof_startup() is replaying segments.
 bool aof_is_replaying();
 
+// Under "always": true if records were written since the last fsync. While
+// it is true, no reply may be sent to a client.
+bool aof_sync_pending();
+
+// Under "always": performs the owed fsync, if any (fatal on failure). The
+// server calls it once per pass of the event loop, before sending replies.
+void aof_sync_owed();
+
 // fsyncs the open segment and closes it, opens the next one, fsyncs the
 // directory, and returns the sequence number of the segment just closed.
 // Returns 0 if the AOF is not open (unit tests).
@@ -85,6 +94,9 @@ uint64_t aof_current_size();
 // Called from the timer tick: under "everysec", fsyncs the open segment if
 // anything was written since the last fsync.
 void aof_periodic_fsync();
+
+// Number of fsyncs of AOF segments since startup (INFO persistence).
+uint64_t aof_fsync_count();
 
 // Called on shutdown: fsyncs and closes the open segment.
 void aof_close();

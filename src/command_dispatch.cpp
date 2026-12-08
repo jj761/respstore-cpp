@@ -1470,6 +1470,7 @@ namespace
                                  : aof_fsync_policy() == AofFsyncPolicy::EverySec ? "everysec"
                                                                                   : "no";
             out += std::string("aof_fsync:") + policy + "\r\n";
+            out += "aof_fsyncs:" + std::to_string(aof_fsync_count()) + "\r\n";
             out += "\r\n";
         }
         if (wanted("stats"))

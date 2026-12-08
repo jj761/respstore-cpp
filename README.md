@@ -136,7 +136,7 @@ The `--appendfsync` policy decides when a write reaches stable storage relative 
 
 | Policy | fsync | Window of loss on power failure | Throughput cost |
 |---|---|---|---|
-| `always` (default) | `fdatasync` before the reply is sent | None for acknowledged writes | One disk flush per write (see Benchmarks) |
+| `always` (default) | `fdatasync` before any reply to a write is sent; all writes of one event-loop pass share one fsync (group commit) | None for acknowledged writes | One disk flush per loop pass (see Benchmarks) |
 | `everysec` | Once a second, from the timer | About the last second of writes | Small |
 | `no` | Left to the kernel | Whatever the kernel had not written back (by default up to about 30 s on Linux) | None |
 

@@ -5,6 +5,7 @@
 #include "test_util.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <dirent.h>
 
 using namespace test_util;
@@ -54,6 +55,53 @@ namespace
         closedir(d);
         std::sort(names.begin(), names.end());
         return names.empty() ? "" : dir + "/" + names.back();
+    }
+    long long info_field(RespClient &c, const std::string &section, const std::string &field)
+    {
+        Reply r = c.cmd({"INFO", section});
+        size_t at = r.str.find(field + ":");
+        if (at == std::string::npos)
+            return -1;
+        return std::atoll(r.str.c_str() + at + field.size() + 1);
+    }
+
+    // appendfsync always must not reply before the write is on disk, but it
+    // does not need one fsync per write: every write executed in one pass of
+    // the event loop can share a single fsync, as long as no reply leaves
+    // before it (group commit, as Redis does).
+    void test_group_commit()
+    {
+        TempDir dir;
+        int port = find_free_port();
+        ServerProcess s(dir.path(), port, {"--appendfsync", "always"});
+        if (!s.start())
+        {
+            check(false, "group commit: server starts");
+            return;
+        }
+        RespClient c(port);
+        long long before = info_field(c, "persistence", "aof_fsyncs");
+        check(before >= 0, "INFO persistence reports aof_fsyncs");
+
+        constexpr int kPipeline = 16;
+        std::string batch;
+        for (int i = 0; i < kPipeline; ++i)
+            batch += encode_command({"SET", "gc" + std::to_string(i), "v"});
+        c.send_raw(batch);
+        int ok = 0;
+        for (int i = 0; i < kPipeline; ++i)
+            ok += c.read_reply().is_ok() ? 1 : 0;
+        long long after = info_field(c, "persistence", "aof_fsyncs");
+        long long used = after - before;
+        check(ok == kPipeline, "group commit: all 16 pipelined SETs acknowledged");
+        check(used >= 1 && used <= 4,
+              "group commit: 16 pipelined writes cost a few fsyncs, not one each (used " + std::to_string(used) + ")");
+
+        s.kill9();
+        ServerProcess s2(dir.path(), port);
+        s2.start();
+        RespClient c2(port);
+        check(c2.cmd({"DBSIZE"}).is_int(kPipeline), "group commit: every acknowledged write survives kill -9");
     }
 } // namespace
 
@@ -112,5 +160,7 @@ int main()
     Reply ttl = c2.cmd({"TTL", "ttlkey"});
     check(ttl.type == Reply::Type::Integer && ttl.integer >= 98 && ttl.integer <= 100,
           "F9 TTL survives replay of the canonical record (" + ttl.describe() + ")");
+
+    test_group_commit();
     return test_summary();
 }

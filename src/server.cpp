@@ -488,6 +488,13 @@ bool Server::service_client(ClientConnection &conn)
             close_client(conn.fd);
             return false;
         }
+        // Group commit: replies to writes wait until after_events() has
+        // made those writes durable with one fsync for the whole pass.
+        if (aof_sync_pending())
+        {
+            mark_dirty(conn.fd);
+            return true;
+        }
         if (!flush_output(conn))
             return false;
         // If the flush made room, keep going with commands still buffered.
@@ -628,21 +635,41 @@ void Server::after_events()
             close_client(fd);
     to_close_.clear();
 
-    for (int fd : dirty_)
+    // Connections with output to send: replicas fed by replication_feed,
+    // and clients whose replies were held back for the fsync. One fsync
+    // first, then every reply of the pass goes out. Servicing a held-back
+    // client may run more of its buffered commands; their writes are owed a
+    // fsync again, so loop until a pass leaves nothing behind.
+    while (!dirty_.empty())
     {
-        ClientConnection *c = find_client(fd);
-        if (c == nullptr || c->pending_close)
-            continue;
-        if (replication_replica_over_limit(*c))
+        aof_sync_owed();
+        std::vector<int> batch;
+        batch.swap(dirty_);
+        for (int fd : batch)
         {
-            std::fprintf(stderr, "dropping replica fd=%d: output buffer over the replica limit\n", fd);
-            close_client(fd);
-            continue;
+            ClientConnection *c = find_client(fd);
+            if (c == nullptr || c->pending_close)
+                continue;
+            if (replication_replica_over_limit(*c))
+            {
+                std::fprintf(stderr, "dropping replica fd=%d: output buffer over the replica limit\n", fd);
+                close_client(fd);
+                continue;
+            }
+            if (replication_link_in_handshake(*c))
+            {
+                if (flush_output(*c))
+                    update_interest(*c);
+                continue;
+            }
+            service_client(*c);
         }
-        if (flush_output(*c))
-            update_interest(*c);
     }
-    dirty_.clear();
+
+    for (int fd : to_close_)
+        if (find_client(fd) != nullptr)
+            close_client(fd);
+    to_close_.clear();
 }
 
 void Server::close_fds_for_fork_child()
