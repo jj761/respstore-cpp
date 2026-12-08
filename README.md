@@ -191,7 +191,55 @@ Bugs found in the original version, with their root causes, fixes and regression
 
 ## Benchmarks
 
-<!-- BENCH -->
+All numbers come from one laptop: Intel i7-1255U, 6 logical CPUs, under WSL2 (kernel 6.6.87.2), against Redis 7.0.15 on the same machine. Both servers run with their append-only log on and the same fsync policy; Redis has RDB snapshots off. The client is the stock `redis-benchmark`: 50 connections, 64-byte values, random keys out of 100,000 (`-r 100000`), so every write does real work. Each cell is the median of 3 runs, and runs alternate between the two servers so that drift (turbo, heat, background load) hits both equally. Reproduce with `python3 benchmarks/bench.py`. Raw output, including the before and after runs below, is in [benchmarks/results.md](benchmarks/results.md).
+
+Requests per second (ratio = respstore / Redis):
+
+| fsync | pipeline | SET | GET | INCR | LPUSH | ZADD |
+|---|---:|---|---|---|---|---|
+| no | 1 | 30,455 / 29,274 (1.04) | 31,481 / 30,746 (1.02) | 24,894 / 28,027 (0.89) | 33,636 / 31,944 (1.05) | 25,634 / 24,534 (1.04) |
+| no | 16 | 155,400 / 193,611 (0.80) | 262,467 / 246,305 (1.07) | 180,995 / 204,290 (0.89) | 215,517 / 161,681 (1.33) | 53,079 / 75,786 (0.70) |
+| everysec | 1 | 27,666 / 29,351 (0.94) | 32,289 / 30,572 (1.06) | 32,410 / 26,038 (1.24) | 31,250 / 24,873 (1.26) | 19,699 / 24,534 (0.80) |
+| everysec | 16 | 94,742 / 113,701 (0.83) | 193,611 / 132,275 (1.46) | 94,742 / 122,324 (0.77) | 128,123 / 138,026 (0.93) | 35,549 / 71,891 (0.49) |
+| always | 1 | 2,156 / 2,216 (0.97) | 20,000 / 28,490 (0.70) | 2,435 / 2,116 (1.15) | 2,322 / 2,568 (0.90) | 2,208 / 2,010 (1.10) |
+| always | 16 | 32,000 / 30,769 (1.04) | 357,143 / 173,913 (2.05) | 32,841 / 30,912 (1.06) | 43,011 / 37,244 (1.15) | 30,488 / 33,113 (0.92) |
+
+How to read it:
+
+- Without pipelining, both servers are bound by round trips and system calls, and respstore lands between 80% and 126% of Redis on every write and on GET outside the `always` rows.
+- At pipeline depth 16 with `no` or `everysec`, Redis is ahead on most writes: respstore reaches 77 to 89% of Redis on SET and INCR, and 49 to 70% on ZADD into one large sorted set. These gaps have not been profiled yet, so no cause is claimed here; they are the first thing to look at next.
+- With `always`, both servers are bound by the disk flush (about 2,000 writes per second without pipelining), and respstore matches Redis because both share one fsync among all the writes of an event-loop pass (see below).
+- Treat differences under about 15% as noise. An earlier run of the matrix on the same day (before random keys and interleaving were added) differed from this one by more than that in several cells, for both servers. The GET cells in the `always` rows come from runs of well under a second and swing the most.
+
+### Optimization 1: pipelined parsing went from quadratic to linear (F19)
+
+Sweeping the pipeline depth (`benchmarks/pipeline_sweep.sh`, `appendfsync no`, fixed keys, median of 5 interleaved runs) showed respstore's GET throughput falling from about 1.2M to 300k requests per second between depth 128 and 2048, while Redis held steady. Under callgrind at depth 2048, 93.8% of all instructions were in `memmove`, called from `std::string::erase` in the parser: after every command it erased the consumed bytes from the front of the read buffer, so a pipeline of P commands moved O(P^2) bytes. The parser now advances a cursor and drops the consumed prefix once per batch.
+
+| depth | SET before | SET after | GET before | GET after |
+|---:|---:|---:|---:|---:|
+| 1 | 32,723 | 33,596 | 37,054 | 34,831 |
+| 16 | 267,023 | 205,023 | 431,034 | 578,035 |
+| 128 | 267,738 | 365,965 | 1,215,806 | 1,126,761 |
+| 2048 | 133,580 | 303,178 | 303,867 | 773,426 |
+
+At depth 2048: 2.3x on SET and 2.5x on GET, and the callgrind cost fell from about 92,500 to 6,100 instructions per request (`memmove` from 93.8% to 8.4%). At depths 1 to 128 the differences are within run-to-run noise.
+
+### Optimization 2: group commit for appendfsync always (F21)
+
+The first full benchmark run showed respstore at about 100 writes per second with `always`, against about 2,300 for Redis. The code explained it: `aof_log` called `fdatasync` once per record, and a flush costs about 10 ms here. Redis instead does one fsync per event-loop iteration, before sending any of that iteration's replies. respstore now does the same: handlers only `write()` their record, replies are held while an fsync is owed, and `after_events()` performs one `fdatasync` for the whole pass before sending them. No reply to a write leaves before the write is durable, so the guarantee is unchanged. A test checks that 16 pipelined writes now cost 1 fsync instead of 16 and survive `kill -9`.
+
+Same machine, same settings, 2,000 requests per test, median of 3 interleaved runs:
+
+| pipeline | command | before | after | Redis (after run) |
+|---:|---|---:|---:|---:|
+| 1 | SET | 109 | 2,123 | 2,099 |
+| 1 | INCR | 81 | 2,064 | 2,064 |
+| 1 | LPUSH | 88 | 2,164 | 2,075 |
+| 16 | SET | 98 | 18,349 | 19,231 |
+| 16 | INCR | 98 | 20,833 | 20,408 |
+| 16 | LPUSH | 110 | 20,619 | 26,316 |
+
+20 to 25x without pipelining and about 190 to 210x at depth 16, where one fsync can now cover up to 800 writes (50 clients x 16).
 
 ## Known limitations and non-goals
 
