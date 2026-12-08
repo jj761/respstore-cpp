@@ -2,12 +2,13 @@
 
 #include "resp_parser.h"
 
+#include <cstdint>
 #include <sys/types.h>
 #include <unordered_map>
 
 // Server: owns the epoll event loop, the listening socket, one timerfd for
-// periodic tasks (active expiry now as a no-op hook; replication heartbeats
-// later), and the set of currently-connected clients.
+// periodic tasks (active expiry, BGSAVE child polling, replication
+// heartbeats), and the set of currently-connected clients.
 //
 // Single-threaded, single event loop -- consistent with the already-decided
 // concurrency model (see g_string_store comment in command_dispatch.cpp).
@@ -17,8 +18,9 @@ public:
     explicit Server(int port);
     ~Server();
 
-    // Real entry point. Blocks forever processing events. Returns non-zero
-    // only on a fatal setup error (bind/listen/epoll_create failure).
+    // Real entry point. Processes events until SIGTERM/SIGINT is received
+    // (see install_signal_handlers), then returns 0. Returns non-zero only on
+    // a fatal setup error (bind/listen/epoll_create failure).
     int run();
 
     // TEST-ONLY. Runs the event loop until at least tick_target timer
@@ -49,15 +51,41 @@ public:
     // cmd_bgsave in the parent, immediately after fork().
     void set_bgsave_child_pid(pid_t pid) { bgsave_child_pid_ = pid; }
 
+    size_t client_count() const { return clients_.size(); }
+
+    // Output-buffer limits (WP1). Past the soft limit the server stops
+    // executing further commands from that client until its pending output
+    // drains (backpressure: a client that pipelines faster than it reads
+    // cannot make the server buffer unbounded replies). Past the hard limit
+    // the client is disconnected. The hard limit must exceed the soft limit
+    // plus the largest single reply (a 512 MB bulk string), otherwise a
+    // legitimate GET of a maximum-size value would be killed.
+    static constexpr size_t kOutputSoftLimit = 64ULL * 1024 * 1024;
+    static constexpr size_t kOutputHardLimit = 1024ULL * 1024 * 1024;
+
+    // Fairness cap: bytes read from one client per readable event. epoll is
+    // level-triggered, so leftover bytes are reported again on the next
+    // epoll_wait, after other ready clients had their turn.
+    static constexpr size_t kMaxReadPerEvent = 1024 * 1024;
+
 private:
+    bool setup();
     bool setup_listen_socket();
     bool setup_timer();
-    void event_loop(long max_ticks); // max_ticks < 0 means run forever
+    void event_loop(long max_ticks); // max_ticks < 0 means run until a shutdown signal
     void accept_new_connection();
-    void handle_client_readable(int fd);
+    void handle_client_event(int fd, uint32_t events);
     void handle_timer_tick();
-    void active_expire_cycle(); // no-op for now, see handover doc
+    void active_expire_cycle();
     void close_client(int fd);
+
+    // Per-client I/O steps. Each returns false if the client was closed
+    // (the ClientConnection reference is then dangling and must not be used).
+    bool read_input(ClientConnection &conn);
+    bool process_commands(ClientConnection &conn); // true if stopped by the soft limit
+    bool flush_output(ClientConnection &conn);
+    bool service_client(ClientConnection &conn);
+    void update_interest(ClientConnection &conn);
 
     int port_;
     int listen_fd_ = -1;
@@ -68,6 +96,14 @@ private:
 
     std::unordered_map<int, ClientConnection> clients_;
 };
+
+// Ignores SIGPIPE (a write to a reset peer must return EPIPE, not kill the
+// process) and installs SIGTERM/SIGINT handlers that ask the event loop to
+// exit cleanly. Called once from main().
+void install_signal_handlers();
+
+// True once SIGTERM or SIGINT was received.
+bool shutdown_requested();
 
 // Set once in main.cpp immediately after the real Server is constructed, so
 // command handlers (cmd_save/cmd_bgsave) can reach it without threading a

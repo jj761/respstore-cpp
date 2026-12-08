@@ -3,21 +3,27 @@
 #include <vector>
 #include <optional>
 #include <cstddef>
+#include <cstdint>
 // ---------------------------------------------------------------------------
 // ClientConnection
 //
 // Per-connection state. read_buffer accumulates raw bytes as they arrive from
 // recv(); parse_cursor tracks how far into read_buffer we've successfully
-// parsed. write_buffer/write_buffer_full are for Phase 3's EPOLLOUT
-// backpressure handling and are unused by the parser itself, included here
-// now so the struct doesn't need to move later.
+// parsed.
 //
-// is_master_link (added Phase 2): true only for the one connection a
-// follower uses to talk to its leader. Not used by anything yet -- Phase 2's
-// execute_command deliberately does NOT wire in the read-only-follower check
-// that references it, since no replication role concept exists in the
-// codebase yet. Added now so the struct doesn't need another mid-project
-// move when Phase 6 needs it, same rationale as is_replica_connection.
+// Output (WP1): command handlers append replies to write_buffer. The server
+// sends from write_buffer[write_offset..] and keeps whatever the kernel did
+// not accept, registering EPOLLOUT until it drains. write_offset avoids
+// erasing the front of a large buffer after every partial send; the buffer
+// is reset once fully sent (or compacted once more than half is consumed).
+//
+// epoll_events is the interest mask currently registered for fd, so the
+// server only calls epoll_ctl(MOD) when it actually changes. peer_closed is
+// set when recv() returns 0: the client will send nothing more, but replies
+// to commands it already sent are still delivered before closing.
+//
+// is_master_link / is_replica_connection: replication roles of this
+// connection (see replication.h once WP5 lands).
 // ---------------------------------------------------------------------------
 struct ClientConnection
 {
@@ -25,9 +31,14 @@ struct ClientConnection
     std::string read_buffer;
     size_t parse_cursor = 0;
     std::string write_buffer;
-    bool write_buffer_full = false;
+    size_t write_offset = 0;
+    uint32_t epoll_events = 0;
+    bool peer_closed = false;
+    bool close_after_flush = false;
     bool is_replica_connection = false;
     bool is_master_link = false;
+
+    size_t pending_output() const { return write_buffer.size() - write_offset; }
 };
 // ---------------------------------------------------------------------------
 // ParseResult / ParseOutcome

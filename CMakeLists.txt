@@ -33,6 +33,7 @@ add_library(respstore_core
     src/datastore/zset_store.cpp
 )
 target_include_directories(respstore_core PUBLIC src)
+target_compile_definitions(respstore_core PUBLIC RESPSTORE_VERSION="${PROJECT_VERSION}")
 add_executable(respstore src/main.cpp)
 target_link_libraries(respstore PRIVATE respstore_core)
 
@@ -70,3 +71,4 @@ function(respstore_integration_test name)
 endfunction()
 
 respstore_integration_test(integration_basic)
+respstore_integration_test(integration_network)

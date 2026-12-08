@@ -34,6 +34,10 @@ namespace
 
 int main(int argc, char **argv)
 {
+    // stdout usually goes to a log file; line buffering keeps the log
+    // readable while the server runs instead of only at exit.
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+
     int port = 6380;
     std::string dir;
 
@@ -93,6 +97,7 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    install_signal_handlers();
     aof_init();
 
     Server server(port);
